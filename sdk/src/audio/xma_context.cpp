@@ -301,6 +301,11 @@ XmaContext::~XmaContext() {
   if (av_frame_) {
     av_frame_free(&av_frame_);
   }
+  if (av_packet_) {
+    av_packet_->data = nullptr;
+    av_packet_->size = 0;
+    av_packet_free(&av_packet_);
+  }
 }
 
 int XmaContext::Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr) {
@@ -308,10 +313,10 @@ int XmaContext::Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr) {
   memory_ = memory;
   guest_ptr_ = guest_ptr;
 
-  // Allocate ffmpeg stuff:
+  // Allocate ffmpeg stuff: PreparePacket points av_packet_->data directly at xma_frame_.data(),
+  // so allocating an unused 128 KB av_buffer per context (40 MiB across 320 contexts) is wasted RAM.
   av_packet_ = av_packet_alloc();
   assert_not_null(av_packet_);
-  av_packet_->buf = av_buffer_alloc(128 * 1024);
 
   // find the XMA2 audio decoder
   av_codec_ = avcodec_find_decoder(AV_CODEC_ID_XMAFRAMES);
@@ -352,6 +357,9 @@ int XmaContext::Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr) {
  * sound) write nothing. It does not change anything that is decoded. At most 200 lines per run.
  */
 void XmaContext::NoteProduction(bool produced, uint8_t reason, const XMA_CONTEXT_DATA& data) {
+  if (produced && !in_silence_) {
+    return;
+  }
   static std::atomic<uint32_t> lines{0};
   const auto now = std::chrono::steady_clock::now();
   if (!produced) {
@@ -362,9 +370,6 @@ void XmaContext::NoteProduction(bool produced, uint8_t reason, const XMA_CONTEXT
     }
     ++passed_silence_;
     silence_reason_ = reason;
-    return;
-  }
-  if (!in_silence_) {
     return;
   }
   in_silence_ = false;

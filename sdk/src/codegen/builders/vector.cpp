@@ -256,34 +256,11 @@ bool build_vaddshs(BuilderContext& ctx) {
 
 bool build_vaddsws(BuilderContext& ctx) {
   // vaddsws: Vector Add Signed Word Saturate
-  auto vD = ctx.v(ctx.insn.operands[0]);
-  auto vA = ctx.v(ctx.insn.operands[1]);
-  auto vB = ctx.v(ctx.insn.operands[2]);
-
-  ctx.println("\t{{");
-  // No direct SSE intrinsic, so use overflow detection and blend
-  ctx.println("\t\tsimde__m128i a = simde_mm_load_si128((simde__m128i*){}.u8);", vA);
-  ctx.println("\t\tsimde__m128i b = simde_mm_load_si128((simde__m128i*){}.u8);", vB);
-  ctx.println("\t\tsimde__m128i sum = simde_mm_add_epi32(a, b);");
-  // Overflow if: (a ^ sum) & (b ^ sum) has MSB set (signs of a,b match but sum differs)
   ctx.println(
-      "\t\tsimde__m128i overflow = simde_mm_and_si128(simde_mm_xor_si128(a, sum), "
-      "simde_mm_xor_si128(b, sum));");
-  // Saturation value: if a positive (MSB=0), use INT32_MAX;
-  // if negative, use INT32_MIN (a >> 31) gives all 1s if negative, all 0s
-  // if positive XOR with 0x7FFFFFFF: negative -> 0x80000000, positive -> 0x7FFFFFFF
-  ctx.println(
-      "\t\tsimde__m128i sat_val = simde_mm_xor_si128(simde_mm_srai_epi32(a, 31), "
-      "simde_mm_set1_epi32(0x7FFFFFFF));");
-  // Blend: select sat_val where overflow MSB is set, else sum
-  ctx.println(
-      "\t\tsimde_mm_store_si128((simde__m128i*){}.u8, "
-      "simde_mm_castps_si128(simde_mm_blendv_ps("
-      "simde_mm_castsi128_ps(sum), "
-      "simde_mm_castsi128_ps(sat_val), "
-      "simde_mm_castsi128_ps(overflow))));",
-      vD);
-  ctx.println("\t}}");
+      "\tsimde_mm_store_si128((simde__m128i*){}.s32, "
+      "rex::ppc::simde_mm_adds_epi32(simde_mm_load_si128((simde__m128i*){}.s32), "
+      "simde_mm_load_si128((simde__m128i*){}.s32)));",
+      ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]));
   return true;
 }
 
@@ -322,13 +299,11 @@ bool build_vadduhs(BuilderContext& ctx) {
 }
 
 bool build_vsubsws(BuilderContext& ctx) {
-  // TODO: vectorize
-  for (size_t i = 0; i < 4; i++) {
-    ctx.println("\t{}.s64 = int64_t({}.s32[{}]) - int64_t({}.s32[{}]);", ctx.temp(),
-                ctx.v(ctx.insn.operands[1]), i, ctx.v(ctx.insn.operands[2]), i);
-    ctx.println("\t{}.s32[{}] = {}.s64 > INT_MAX ? INT_MAX : {}.s64 < INT_MIN ? INT_MIN : {}.s64;",
-                ctx.v(ctx.insn.operands[0]), i, ctx.temp(), ctx.temp(), ctx.temp());
-  }
+  ctx.println(
+      "\tsimde_mm_store_si128((simde__m128i*){}.s32, "
+      "rex::ppc::simde_mm_subs_epi32(simde_mm_load_si128((simde__m128i*){}.s32), "
+      "simde_mm_load_si128((simde__m128i*){}.s32)));",
+      ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]));
   return true;
 }
 
@@ -345,11 +320,9 @@ bool build_vsububs(BuilderContext& ctx) {
 bool build_vsubuws(BuilderContext& ctx) {
   ctx.println(
       "\tsimde_mm_store_si128((simde__m128i*){}.u32, "
-      "simde_mm_sub_epi32(simde_mm_load_si128((simde__m128i*) {}.u32), "
-      "simde_mm_min_epu32(simde_mm_load_si128((simde__m128i*){}.u32), "
-      "simde_mm_load_si128((simde__m128i*){}.u32))));",
-      ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[1]),
-      ctx.v(ctx.insn.operands[2]));
+      "rex::ppc::simde_mm_subs_epu32(simde_mm_load_si128((simde__m128i*){}.u32), "
+      "simde_mm_load_si128((simde__m128i*){}.u32)));",
+      ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]));
   return true;
 }
 
@@ -680,10 +653,8 @@ bool build_vcmpgtuh(BuilderContext& ctx) {
 bool build_vcmpgtuw(BuilderContext& ctx) {
   ctx.println(
       "\tsimde_mm_store_si128((simde__m128i*){}.u32, "
-      "simde_mm_cmpgt_epi32(simde_mm_xor_si128(simde_mm_load_si128((simde__m128i*){}.u32), "
-      "simde_mm_set1_epi32((int32_t)0x80000000)), "
-      "simde_mm_xor_si128(simde_mm_load_si128((simde__m128i*){}.u32), "
-      "simde_mm_set1_epi32((int32_t)0x80000000))));",
+      "rex::ppc::simde_mm_cmpgt_epu32(simde_mm_load_si128((simde__m128i*){}.u32), "
+      "simde_mm_load_si128((simde__m128i*){}.u32)));",
       ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]));
 
   if (isRecordForm(ctx.insn))
@@ -1013,24 +984,21 @@ bool build_vsrw(BuilderContext& ctx) {
 
 bool build_vspltb(BuilderContext& ctx) {
   // NOTE: accounting for full vector reversal here
-  uint32_t perm = 15 - ctx.insn.operands[2];
+  uint32_t lane = 15 - (ctx.insn.operands[2] & 0xF);
   ctx.println(
       "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
-      "simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*){}.u8), "
-      "simde_mm_set1_epi8(char(0x{:X}))));",
-      ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), perm);
+      "rex::ppc::simde_mm_vspltb_lane<{}>(simde_mm_load_si128((simde__m128i*){}.u8)));",
+      ctx.v(ctx.insn.operands[0]), lane, ctx.v(ctx.insn.operands[1]));
   return true;
 }
 
 bool build_vsplth(BuilderContext& ctx) {
   // NOTE: accounting for full vector reversal here
-  uint32_t perm = 7 - ctx.insn.operands[2];
-  perm = (perm * 2) | ((perm * 2 + 1) << 8);
+  uint32_t lane = 7 - (ctx.insn.operands[2] & 0x7);
   ctx.println(
       "\tsimde_mm_store_si128((simde__m128i*){}.u16, "
-      "simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*){}.u16), "
-      "simde_mm_set1_epi16(short(0x{:X}))));",
-      ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), perm);
+      "rex::ppc::simde_mm_vsplth_lane<{}>(simde_mm_load_si128((simde__m128i*){}.u16)));",
+      ctx.v(ctx.insn.operands[0]), lane, ctx.v(ctx.insn.operands[1]));
   return true;
 }
 
@@ -1086,26 +1054,19 @@ bool build_vpkuhum(BuilderContext& ctx) {
   // Vector Pack Unsigned Halfword Unsigned Modulo - pack low 8 bits from each halfword
   ctx.println(
       "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
-      "simde_mm_packus_epi16(simde_mm_and_si128(simde_mm_load_si128((simde__m128i*){}.u16), "
-      "simde_mm_set1_epi16(0xFF)), simde_mm_and_si128(simde_mm_load_si128((simde__m128i*){}.u16), "
-      "simde_mm_set1_epi16(0xFF))));",
+      "rex::ppc::simde_mm_vpkuhum(simde_mm_load_si128((simde__m128i*){}.u16), "
+      "simde_mm_load_si128((simde__m128i*){}.u16)));",
       ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[2]), ctx.v(ctx.insn.operands[1]));
   return true;
 }
 
 bool build_vpkuhus(BuilderContext& ctx) {
   // Vector Pack Unsigned Halfword Unsigned Saturate
-  // NOTE(tomc): _mm_packus_epi16 treats inputs as signed, so we need custom saturation for
-  // unsigned. Unsigned halfwords >= 0x8000 would be interpreted as negative and clamped to 0
-  // instead of 0xFF.
-  for (size_t i = 0; i < 8; i++) {
-    ctx.println("\t{}.u8[{}] = {}.u16[{}] > 0xFF ? 0xFF : (uint8_t){}.u16[{}];",
-                ctx.v(ctx.insn.operands[0]), 15 - i, ctx.v(ctx.insn.operands[1]), 7 - i,
-                ctx.v(ctx.insn.operands[1]), 7 - i);
-    ctx.println("\t{}.u8[{}] = {}.u16[{}] > 0xFF ? 0xFF : (uint8_t){}.u16[{}];",
-                ctx.v(ctx.insn.operands[0]), 7 - i, ctx.v(ctx.insn.operands[2]), 7 - i,
-                ctx.v(ctx.insn.operands[2]), 7 - i);
-  }
+  ctx.println(
+      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+      "rex::ppc::simde_mm_vpkuhus(simde_mm_load_si128((simde__m128i*){}.u16), "
+      "simde_mm_load_si128((simde__m128i*){}.u16)));",
+      ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[2]), ctx.v(ctx.insn.operands[1]));
   return true;
 }
 
@@ -1113,27 +1074,19 @@ bool build_vpkuwum(BuilderContext& ctx) {
   // Vector Pack Unsigned Word Unsigned Modulo - pack low 16 bits from each word
   ctx.println(
       "\tsimde_mm_store_si128((simde__m128i*){}.u16, "
-      "simde_mm_packus_epi32(simde_mm_and_si128(simde_mm_load_si128((simde__m128i*){}.u32), "
-      "simde_mm_set1_epi32(0xFFFF)), "
-      "simde_mm_and_si128(simde_mm_load_si128((simde__m128i*){}.u32), "
-      "simde_mm_set1_epi32(0xFFFF))));",
+      "rex::ppc::simde_mm_vpkuwum(simde_mm_load_si128((simde__m128i*){}.u32), "
+      "simde_mm_load_si128((simde__m128i*){}.u32)));",
       ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[2]), ctx.v(ctx.insn.operands[1]));
   return true;
 }
 
 bool build_vpkuwus(BuilderContext& ctx) {
   // Vector Pack Unsigned Word Unsigned Saturate
-
-  // NOTE(tomc): _mm_packus_epi32 treats inputs as signed, so we need custom saturation for unsigned
-  // Saturate each u32 to [0, 0xFFFF], then pack to u16
-  for (size_t i = 0; i < 4; i++) {
-    ctx.println("\t{}.u16[{}] = {}.u32[{}] > 0xFFFF ? 0xFFFF : (uint16_t){}.u32[{}];",
-                ctx.v(ctx.insn.operands[0]), 7 - i, ctx.v(ctx.insn.operands[1]), 3 - i,
-                ctx.v(ctx.insn.operands[1]), 3 - i);
-    ctx.println("\t{}.u16[{}] = {}.u32[{}] > 0xFFFF ? 0xFFFF : (uint16_t){}.u32[{}];",
-                ctx.v(ctx.insn.operands[0]), 3 - i, ctx.v(ctx.insn.operands[2]), 3 - i,
-                ctx.v(ctx.insn.operands[2]), 3 - i);
-  }
+  ctx.println(
+      "\tsimde_mm_store_si128((simde__m128i*){}.u16, "
+      "rex::ppc::simde_mm_vpkuwus(simde_mm_load_si128((simde__m128i*){}.u32), "
+      "simde_mm_load_si128((simde__m128i*){}.u32)));",
+      ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[2]), ctx.v(ctx.insn.operands[1]));
   return true;
 }
 

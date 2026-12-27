@@ -46,6 +46,11 @@ REXCVAR_DEFINE_BOOL(sa2_renut_vblank_pacing, true, "SA2",
 // The native renderer's relaxed vsync key (src/me/me_native_system.cpp), the player's setting.
 REXCVAR_DEFINE_BOOL(mgr_renut_vsync_relaxed, true, "MGR",
                     "Release a late frame immediately while preserving the guest presentation interval");
+REXCVAR_DEFINE_INT32(sa2_renut_pacing_report_s, 10, "SA2",
+                     "Seconds between the [renut] game thread Swap-to-Swap pacing lines (1-60; they report the "
+                     "game thread's work a frame, its worst frame and frames late). 1 or 2 shows a frame-rate drop "
+                     "and its recovery per second.")
+    .range(1, 60);
 
 namespace sa2::renut {
 
@@ -100,7 +105,8 @@ void NoteRelease(Clock::time_point arrived, Clock::time_point released, bool lat
   }
   s.released = released;
   if (s.since == Clock::time_point{}) s.since = released;
-  if (released - s.since < std::chrono::seconds(10)) return;
+  const int report_s = std::max(1, int(REXCVAR_GET(sa2_renut_pacing_report_s)));
+  if (released - s.since < std::chrono::seconds(report_s)) return;
   if (s.frames)
     REXLOG_INFO("[renut] game thread, {:.1f} s: {} frames, {:.2f} ms a frame from Swap to Swap (most {:.2f} ms), "
                 "{:.2f} ms a frame paced; {} frames late (sa2_renut_vblank_pacing)",

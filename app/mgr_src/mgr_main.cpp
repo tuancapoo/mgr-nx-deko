@@ -41,6 +41,7 @@ REXCVAR_DEFINE_BOOL(mgr_shared_input, true, "MGR input",
 #include "renut_engine/gpu/banjo_renut_select.h"
 #include "renut_engine/gpu/overlay/app_integration.h"
 #include "renut_engine/gpu/banjo_renut_capture.h"
+#include "renut_engine/perf/frame_stats.h"
 #include "sa2_capture.h"
 #endif
 
@@ -192,6 +193,8 @@ class MgrApp : public rex::ReXApp {
 #endif
            "input_xbox_layout = true\nmgr_shared_input = true\n"
            "sa2_renut_msaa = 0\nswitch_profile_report = false\nswitch_profile_stacks = false\n"
+           "sa2_enhancements_report_s = 0\nlog_async = false\nlog_to_file = false\nlog_level = \"warn\"\n"
+           "sa2_io_warning_ms = 0\nsa2_io_summary_s = 0\nasset_pack_build = false\nmgr_gpu_wait_sleep = true\n"
            "sa2_render_height_handheld = 360\nsa2_render_height_docked = 360\n";
 #elif REX_PLATFORM_SWITCH
     // Performance baseline; explicit mgr.toml values still override these.
@@ -209,8 +212,18 @@ class MgrApp : public rex::ReXApp {
     sa2::enh::Resolve();
 #endif
 #if defined(MGR_RENUT_RENDERER)
-    REXLOG_INFO("[mgr-deko] MGR reNut D3D renderer; upstream SA2 adf3a4eee524; built {} {}",
-                __DATE__, __TIME__);
+  REXLOG_INFO("[mgr-deko] MGR reNut D3D renderer; upstream SA2 adf3a4eee524; built {} {}",
+              __DATE__, __TIME__);
+  // banjo-nx (2026-12-27): the SDK debug overlay (L+R+Up on the Switch) shows the frame statistics:
+  // "Guest: X FPS (Y ms)" from the Renut frame stats (game frames; the overlay's own help text).
+  SetGuestFrameStats([] {
+    const renut::frame_stats::Snapshot s = renut::frame_stats::Get();
+    rex::ui::FrameStats out;
+    out.fps = s.fps;
+    out.frame_time_ms = s.frame_ms;
+    out.frame_count = s.history_count > 0 ? uint64_t(s.history_count) : 0;
+    return out;
+  });
 #endif
 #if !REX_PLATFORM_SWITCH
     if (!rex::cvar::HasNonDefaultValue("gpu_plugin")) {
@@ -400,6 +413,7 @@ class MgrApp : public rex::ReXApp {
       mgr::RegisterMissingFunctions(rt->function_dispatcher());
     }
 #if defined(MGR_NATIVE_RENDERER) || defined(MGR_RENUT_RENDERER)
+    sa2::enh::ApplyGpuBoost();
     sa2::enh::StartReport();
     sa2::render::RegisterKeys();
 #endif

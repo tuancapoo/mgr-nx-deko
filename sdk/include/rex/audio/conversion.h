@@ -18,6 +18,9 @@
 #include <rex/audio/downmix.h>
 #include <rex/platform.h>
 #include <rex/types.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace rex::audio::conversion {
 
@@ -129,7 +132,34 @@ inline void sequential_6_BE_to_interleaved_2_LE(float* output, const float* inpu
   // Default 5.1 channel mapping is fl, fr, fc, lf, bl, br
   // https://docs.microsoft.com/en-us/windows/win32/xaudio2/xaudio2-default-channel-mapping
   const float scale = fold.scale * gain;
-  for (size_t sample = 0; sample < ch_sample_count; sample++) {
+  size_t sample = 0;
+#if defined(__aarch64__)
+  const float32x4_t vcenter = vdupq_n_f32(fold.center);
+  const float32x4_t vlfe = vdupq_n_f32(fold.lfe);
+  const float32x4_t vsurround = vdupq_n_f32(fold.surround);
+  const float32x4_t vscale = vdupq_n_f32(scale);
+  const float32x4_t vlo = vdupq_n_f32(-1.0f);
+  const float32x4_t vhi = vdupq_n_f32(1.0f);
+  auto load_be_f32x4 = [](const float* p) -> float32x4_t {
+    return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(p))));
+  };
+  for (; sample + 4 <= ch_sample_count; sample += 4) {
+    const float32x4_t fl = load_be_f32x4(&input[0 * ch_sample_count + sample]);
+    const float32x4_t fr = load_be_f32x4(&input[1 * ch_sample_count + sample]);
+    const float32x4_t fc = load_be_f32x4(&input[2 * ch_sample_count + sample]);
+    const float32x4_t lf = load_be_f32x4(&input[3 * ch_sample_count + sample]);
+    const float32x4_t bl = load_be_f32x4(&input[4 * ch_sample_count + sample]);
+    const float32x4_t br = load_be_f32x4(&input[5 * ch_sample_count + sample]);
+    const float32x4_t mid = vaddq_f32(vmulq_f32(fc, vcenter), vmulq_f32(lf, vlfe));
+    float32x4_t left = vmulq_f32(vaddq_f32(vaddq_f32(fl, mid), vmulq_f32(bl, vsurround)), vscale);
+    float32x4_t right = vmulq_f32(vaddq_f32(vaddq_f32(fr, mid), vmulq_f32(br, vsurround)), vscale);
+    left = vminq_f32(vmaxq_f32(left, vlo), vhi);
+    right = vminq_f32(vmaxq_f32(right, vlo), vhi);
+    const float32x4x2_t lr = {{left, right}};
+    vst2q_f32(&output[sample * 2], lr);
+  }
+#endif
+  for (; sample < ch_sample_count; sample++) {
     const float fl = rex::byte_swap(input[0 * ch_sample_count + sample]);
     const float fr = rex::byte_swap(input[1 * ch_sample_count + sample]);
     const float fc = rex::byte_swap(input[2 * ch_sample_count + sample]);

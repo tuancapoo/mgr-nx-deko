@@ -35,7 +35,7 @@ MACROS = MARKER + '''
 #if defined(REX_GUEST_CAS_LEGACY)
 #define REX_GUEST_CAS(p, e, d) __sync_bool_compare_and_swap((p), (e), (d))
 #else
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(REX_ATOMIC_NO_LEGACY_CHECK)
 extern "C" unsigned char g_rex_atomic_legacy_barrier;
 #endif
 template <typename T, typename E, typename D>
@@ -43,7 +43,7 @@ template <typename T, typename E, typename D>
   T expected = static_cast<T>(e);
   const bool swapped = __atomic_compare_exchange_n(p, &expected, static_cast<T>(d), false, __ATOMIC_SEQ_CST,
                                                    __ATOMIC_SEQ_CST);
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(REX_ATOMIC_NO_LEGACY_CHECK)
   if (g_rex_atomic_legacy_barrier) [[unlikely]] __asm__ __volatile__("dmb ish" ::: "memory");
 #endif
   return swapped;
@@ -78,14 +78,49 @@ def main():
                 open(path, 'w', encoding='utf-8', newline='\n').write(text.replace(old, new))
     pch = os.path.join(a.gen, pchs[0])
     text = open(pch, encoding='utf-8').read()
-    if not a.undo and MARKER not in text:
+    pch_refreshed = False
+    if not a.undo:
         anchor = '#define REX_LOAD_U8(x)'
         if anchor not in text:
             sys.exit('ERROR (post-codegen patch): guest_cas: no REX_LOAD_U8 in %s: the generated pch changed' % pch)
-        if not a.check:
-            open(pch, 'w', encoding='utf-8', newline='\n').write(text.replace(anchor, MACROS + anchor, 1))
+        if MARKER in text:
+            start = text.index(MARKER)
+            # Other post-codegen tools may have inserted their own macro blocks after ours, so the end of this block
+            # is its matching #endif, not the REX_LOAD_U8 anchor. Find it by preprocessor nesting.
+            end = -1
+            depth = 0
+            pos = text.find('\n', start)
+            while pos != -1:
+                line_end = text.find('\n', pos + 1)
+                if line_end == -1:
+                    line_end = len(text)
+                line = text[pos + 1:line_end].strip()
+                if line.startswith('#if'):
+                    depth += 1
+                elif line.startswith('#endif'):
+                    depth -= 1
+                    if depth == 0:
+                        end = line_end + 1 if line_end < len(text) else len(text)
+                        break
+                pos = line_end
+            if end < 0:
+                sys.exit('ERROR (post-codegen patch): guest_cas: the marked macro block has no matching #endif in %s' % pch)
+            if text[start:end] != MACROS:
+                # An older generated PCH carries the previous macro block (without the new guard): replace it.
+                pch_refreshed = True
+                if not a.check:
+                    text = text[:start] + MACROS + text[end:]
+        else:
+            pch_refreshed = True
+            if not a.check:
+                text = text.replace(anchor, MACROS + anchor, 1)
+        if pch_refreshed and not a.check:
+            open(pch, 'w', encoding='utf-8', newline='\n').write(text)
     print('guest_cas%s: %d compare-and-swap sites %s in %d files (%d already in that form)' %
           (' (check only)' if a.check else '', sites, 'restored' if a.undo else 'rewritten', changed, present))
+    if pch_refreshed:
+        print('guest_cas: %s %s' % ('needs the current macro block' if a.check else 'updated',
+                                     pch))
 
 
 if __name__ == '__main__':

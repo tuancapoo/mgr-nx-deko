@@ -197,12 +197,12 @@ bool IsCommittedWindowAddress(State& s, uint64_t addr) {
 enum class ReadOnly { kNoTry, kSi, kNo };
 ReadOnly g_read_only = ReadOnly::kNoTry;
 
-/* Returns true if the page was protected through permissions. */
-bool ProtectWithPermissions(uint8_t* page, bool read_only) {
-    if (g_read_only == ReadOnly::kNo) return false;
+/* Returns true if the contiguous page range was protected through permissions. */
+bool ProtectRangeWithPermissions(uint8_t* addr, size_t len, bool read_only) {
+    if (g_read_only == ReadOnly::kNo || len == 0) return false;
 
     const Result rc = svcSetProcessMemoryPermission(
-        Proc(), reinterpret_cast<u64>(page), kPageSize, read_only ? Perm_R : Perm_Rw);
+        Proc(), reinterpret_cast<u64>(addr), len, read_only ? Perm_R : Perm_Rw);
     if (R_FAILED(rc)) {
         if (g_read_only == ReadOnly::kNoTry) {
             g_read_only = ReadOnly::kNo;  // do not try again
@@ -211,6 +211,10 @@ bool ProtectWithPermissions(uint8_t* page, bool read_only) {
     }
     g_read_only = ReadOnly::kSi;
     return true;
+}
+
+bool ProtectWithPermissions(uint8_t* page, bool read_only) {
+    return ProtectRangeWithPermissions(page, kPageSize, read_only);
 }
 void UnmapWindowRange(State& s, size_t win_off, uint8_t* src, size_t len) {
     if (g_read_only == ReadOnly::kSi) {
@@ -253,9 +257,18 @@ bool MapWindowRangeReadOnly(State& s, size_t win_off, uint8_t* src, size_t len) 
         return false;
     }
     s.mapped += len;
-    for (auto it = s.protection.lower_bound(win_off);
-         it != s.protection.end() && it->first < win_off + len; ++it) {
-        ProtectWithPermissions(s.base + it->first, true);
+    // Coalesce contiguous protected pages into one svcSetProcessMemoryPermission call per run.
+    auto it = s.protection.lower_bound(win_off);
+    const size_t range_end = win_off + len;
+    while (it != s.protection.end() && it->first < range_end) {
+        const size_t run_start = it->first;
+        size_t run_end = run_start + kPageSize;
+        ++it;
+        while (it != s.protection.end() && it->first == run_end && run_end < range_end) {
+            run_end += kPageSize;
+            ++it;
+        }
+        ProtectRangeWithPermissions(s.base + run_start, run_end - run_start, true);
     }
     return true;
 }
@@ -643,38 +656,81 @@ bool RexGmProtect(uint8_t* address, size_t length, RexGmAccess access, RexGmAcce
         if (it == s.protection.end() || it->first >= end) return true;
     }
 
+    size_t perm_run_start = 0;
+    size_t perm_run_len = 0;
+    bool perm_run_ro = false;
+    // Commit a page's logical permission only after its host operation succeeded. If the host operation fails, the
+    // page keeps its old logical state, so a retry does not take the writable fast path over an unmapped page.
+    auto commit_perm_page = [&](size_t rp) {
+        if (must_be) s.protection.erase(rp);
+        else s.protection[rp] = access;
+    };
+    auto flush_perm_run = [&]() -> bool {
+        if (perm_run_len == 0) return true;
+        const size_t run_start = perm_run_start;
+        const size_t run_len = perm_run_len;
+        if (ProtectRangeWithPermissions(s.base + run_start, run_len, perm_run_ro)) {
+            for (size_t rp = run_start; rp < run_start + run_len; rp += kPageSize)
+                commit_perm_page(rp);
+            perm_run_len = 0;
+            return true;
+        }
+        // Fallback: per-page unmap/map if permission syscall is rejected.
+        for (size_t rp = run_start; rp < run_start + run_len; rp += kPageSize) {
+            if (const View* rv = ViewFor(s, wbase + rp)) {
+                const size_t roff = rv->offset + (rp - static_cast<size_t>(rv->base - s.base));
+                if (Chunk* rc_chunk = ChunkAt(s, roff)) {
+                    const u64 rsrc = reinterpret_cast<u64>(
+                        static_cast<uint8_t*>(rc_chunk->shadow) + (roff - rc_chunk->offset));
+                    const Result rc =
+                        perm_run_ro ? svcUnmapProcessMemory(s.base + rp, Proc(), rsrc, kPageSize)
+                                    : svcMapProcessMemory(s.base + rp, Proc(), rsrc, kPageSize);
+                    if (R_FAILED(rc)) {
+                        s.last_result = rc;
+                        perm_run_len = 0;
+                        return false;
+                    }
+                    if (perm_run_ro) s.mapped -= kPageSize;
+                    else s.mapped += kPageSize;
+                }
+            }
+            // This page's mapping operation succeeded: commit its logical permission before the next page.
+            commit_perm_page(rp);
+        }
+        perm_run_len = 0;
+        return true;
+    };
+
     for (size_t p = begin; p < end; p += kPageSize) {
         const bool was = (AccessOf(s, p) == REX_GM_WRITE);
+        bool deferred = false;
 
         if (was != must_be) {
-            /*
-             * The view is looked up per page: a range can cross the boundary
-             * between two views with different offsets.
-             */
             if (const View* v = ViewFor(s, wbase + p)) {
                 const size_t off_mapping =
                     v->offset + (p - static_cast<size_t>(v->base - s.base));
                 size_t vi = 0;
                 Chunk* c = ChunkAt(s, off_mapping);
-                /*
-                 * If the chunk has not entered this view yet, there is nothing to map
-                 * or unmap: the permission is recorded and the first access will bring
-                 * the chunk in with the right permission already.
-                 */
                 const bool in_view = c != nullptr && ViewIndexFor(s, wbase + p, &vi) &&
                                       s.view_mapped.count({vi, c->offset}) != 0;
                 if (in_view) {
-                    const u64 src = reinterpret_cast<u64>(
-                        static_cast<uint8_t*>(c->shadow) + (off_mapping - c->offset));
-                    /*
-                     * Permissions are tried first, which keeps the page readable. If the
-                     * kernel refuses, it falls back to the usual unmap. ProtectWithPermissions
-                     * remembers whether it works.
-                     */
-                    if (!ProtectWithPermissions(s.base + p, was)) {
+                    if (g_read_only != ReadOnly::kNo) {
+                        if (perm_run_len != 0 &&
+                            (perm_run_start + perm_run_len != p || perm_run_ro != was)) {
+                            if (!flush_perm_run()) return false;
+                        }
+                        if (perm_run_len == 0) {
+                            perm_run_start = p;
+                            perm_run_ro = was;
+                        }
+                        perm_run_len += kPageSize;
+                        deferred = true;
+                    } else {
+                        const u64 src = reinterpret_cast<u64>(
+                            static_cast<uint8_t*>(c->shadow) + (off_mapping - c->offset));
                         const Result rc =
                             was ? svcUnmapProcessMemory(s.base + p, Proc(), src, kPageSize)
-                                   : svcMapProcessMemory(s.base + p, Proc(), src, kPageSize);
+                                : svcMapProcessMemory(s.base + p, Proc(), src, kPageSize);
                         if (R_FAILED(rc)) {
                             s.last_result = rc;
                             return false;
@@ -683,16 +739,12 @@ bool RexGmProtect(uint8_t* address, size_t length, RexGmAccess access, RexGmAcce
                         else s.mapped += kPageSize;
                     }
                 }
-                /*
-                 * Not committed: nothing to map, but the permission is still recorded
-                 * and RexGmCommit will honor it on commit.
-                 */
             }
         }
 
-        if (must_be) s.protection.erase(p);
-        else s.protection[p] = access;
+        if (!deferred) commit_perm_page(p);
     }
+    if (!flush_perm_run()) return false;
     return true;
 }
 

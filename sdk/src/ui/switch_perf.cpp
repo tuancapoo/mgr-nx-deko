@@ -188,6 +188,7 @@ struct Calls {
   std::atomic<u64> bytes{0};
 };
 Calls g_calls[kCallsCount];
+std::atomic<bool> g_profile_report_active{false};
 
 inline void Note(unsigned id, u64 from, u64 bytes = 0) {
   const u64 ticks = armGetSystemTick() - from;
@@ -1000,6 +1001,7 @@ void ProfilerMain(void*) {
   // overlay's FPS and resolution keep going.
   const bool report = rex::cvar::GetFlagByName("switch_profile_report") != "false";
   if (!report) sample_stacks = false;
+  g_profile_report_active.store(report, std::memory_order_relaxed);
 
   u64 counters_last[kCounterCount]{};
   for (unsigned i = 0; i < kCounterCount; ++i) {
@@ -1028,8 +1030,9 @@ void ProfilerMain(void*) {
 
   size_t rr = 0;
   size_t mode_index = 0;
+  constexpr s64 kIdleOverlayIntervalNs = 1000LL * 1000 * 1000;  // 1 s when profiling & sampling are off
   while (true) {
-    __real_svcSleepThread(sample_stacks ? kSampleIntervalNs : kPassiveIntervalNs);
+    __real_svcSleepThread(sample_stacks ? kSampleIntervalNs : (report ? kPassiveIntervalNs : kIdleOverlayIntervalNs));
 
     for (size_t tries = 0; sample_stacks && tries < kMaxThreads; ++tries) {
       const size_t idx = rr;
@@ -1131,6 +1134,9 @@ Result __wrap_threadClose(Thread* t) {
 
 /* libnx calls that cost IPC or walk memory. See g_calls. */
 Result __wrap_nvFenceWait(NvFence* f, s32 timeout_us) {
+  if (!g_profile_report_active.load(std::memory_order_relaxed)) [[likely]] {
+    return __real_nvFenceWait(f, timeout_us);
+  }
   const u64 from = armGetSystemTick();
   const Result rc = __real_nvFenceWait(f, timeout_us);
   Note(timeout_us == 0 ? kFenceQuery : kFenceWait, from);
@@ -1138,6 +1144,9 @@ Result __wrap_nvFenceWait(NvFence* f, s32 timeout_us) {
 }
 
 Result __wrap_nvGpuChannelKickoff(NvGpuChannel* c) {
+  if (!g_profile_report_active.load(std::memory_order_relaxed)) [[likely]] {
+    return __real_nvGpuChannelKickoff(c);
+  }
   const u64 from = armGetSystemTick();
   const Result rc = __real_nvGpuChannelKickoff(c);
   Note(kKickoff, from);
@@ -1145,6 +1154,9 @@ Result __wrap_nvGpuChannelKickoff(NvGpuChannel* c) {
 }
 
 Result __wrap_nvMapCreate(NvMap* m, void* cpu_addr, u32 size, u32 align, NvKind kind, bool is_cpu_cacheable) {
+  if (!g_profile_report_active.load(std::memory_order_relaxed)) [[likely]] {
+    return __real_nvMapCreate(m, cpu_addr, size, align, kind, is_cpu_cacheable);
+  }
   const u64 from = armGetSystemTick();
   const Result rc = __real_nvMapCreate(m, cpu_addr, size, align, kind, is_cpu_cacheable);
   Note(is_cpu_cacheable ? kNvMapCached : kNvMapNoCache, from, size);
@@ -1152,6 +1164,9 @@ Result __wrap_nvMapCreate(NvMap* m, void* cpu_addr, u32 size, u32 align, NvKind 
 }
 
 Result __wrap_nvAddressSpaceAllocFixed(NvAddressSpace* a, bool sparse, u64 size, iova_t iova) {
+  if (!g_profile_report_active.load(std::memory_order_relaxed)) [[likely]] {
+    return __real_nvAddressSpaceAllocFixed(a, sparse, size, iova);
+  }
   const u64 from = armGetSystemTick();
   const Result rc = __real_nvAddressSpaceAllocFixed(a, sparse, size, iova);
   Note(kReserveAddress, from, size);
@@ -1160,6 +1175,10 @@ Result __wrap_nvAddressSpaceAllocFixed(NvAddressSpace* a, bool sparse, u64 size,
 
 Result __wrap_nvioctlNvhostAsGpu_MapBufferEx(u32 fd, u32 flags, u32 kind, u32 nvmap_handle, u32 page_size,
                                              u64 buffer_offset, u64 mapping_size, u64 input_offset, u64* offset) {
+  if (!g_profile_report_active.load(std::memory_order_relaxed)) [[likely]] {
+    return __real_nvioctlNvhostAsGpu_MapBufferEx(fd, flags, kind, nvmap_handle, page_size, buffer_offset,
+                                                 mapping_size, input_offset, offset);
+  }
   const u64 from = armGetSystemTick();
   const Result rc = __real_nvioctlNvhostAsGpu_MapBufferEx(fd, flags, kind, nvmap_handle, page_size, buffer_offset,
                                                           mapping_size, input_offset, offset);
@@ -1168,6 +1187,10 @@ Result __wrap_nvioctlNvhostAsGpu_MapBufferEx(u32 fd, u32 flags, u32 kind, u32 nv
 }
 
 void __wrap_armDCacheClean(void* addr, size_t size) {
+  if (!g_profile_report_active.load(std::memory_order_relaxed)) [[likely]] {
+    __real_armDCacheClean(addr, size);
+    return;
+  }
   const u64 from = armGetSystemTick();
   __real_armDCacheClean(addr, size);
   Note(kCacheClean, from, size);
@@ -1189,11 +1212,14 @@ void __wrap_armDCacheClean(void* addr, size_t size) {
 std::atomic<unsigned> g_interval_swap{0};
 
 Result __wrap_nwindowQueueBuffer(NWindow* nw, s32 slot, const NvMultiFence* fence) {
-  const u64 from = armGetSystemTick();
   const unsigned request = g_interval_swap.load(std::memory_order_relaxed);
   if (request != 0 && nw != nullptr && nw->swap_interval != request) {
     nwindowSetSwapInterval(nw, request);
   }
+  if (!g_profile_report_active.load(std::memory_order_relaxed)) [[likely]] {
+    return __real_nwindowQueueBuffer(nw, slot, fence);
+  }
+  const u64 from = armGetSystemTick();
   const Result rc = __real_nwindowQueueBuffer(nw, slot, fence);
   Note(kQueueBuffer, from);
   return rc;
@@ -1201,6 +1227,9 @@ Result __wrap_nwindowQueueBuffer(NWindow* nw, s32 slot, const NvMultiFence* fenc
 
 Result __wrap_bqDequeueBuffer(Binder* b, bool async, u32 width, u32 height, s32 format, u32 usage, s32* buf,
                               NvMultiFence* fence) {
+  if (!g_profile_report_active.load(std::memory_order_relaxed)) [[likely]] {
+    return __real_bqDequeueBuffer(b, async, width, height, format, usage, buf, fence);
+  }
   const u64 from = armGetSystemTick();
   const Result rc = __real_bqDequeueBuffer(b, async, width, height, format, usage, buf, fence);
   Note(kDequeueBuffer, from);
@@ -1208,6 +1237,10 @@ Result __wrap_bqDequeueBuffer(Binder* b, bool async, u32 width, u32 height, s32 
 }
 
 void __wrap_svcSleepThread(s64 nano) {
+  if (!g_profile_report_active.load(std::memory_order_relaxed)) [[likely]] {
+    __real_svcSleepThread(nano);
+    return;
+  }
   const u64 from = armGetSystemTick();
   __real_svcSleepThread(nano);
   Note(nano == 0 ? kSleep0 : nano < 0 ? kSleepYield : nano <= 1000000 ? kSleepShort : kSleepLong, from);

@@ -1026,6 +1026,11 @@ void FlushTextureFillsLocked() {
   g_pending_fills.clear();
 }
 
+// True while any texture read is still deferred to the guest's kick (FlushTextureFillsLocked).
+bool HasPendingTextureFillsLocked() {
+  return !g_pending_fills.empty();
+}
+
 HostTexture *FindHostTextureLocked(u32 texture_va) {
   auto it = g_textures.find(texture_va);
   return it != g_textures.end() ? it->second.get() : nullptr;

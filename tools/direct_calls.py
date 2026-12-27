@@ -30,11 +30,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # repositor
 APP = os.path.join(ROOT, 'app')
 GEN = os.path.join(APP, 'generated', 'default')
 SDK = os.environ.get('REXSDK_DIR') or os.path.join(ROOT, 'sdk')
-SOURCES = [os.path.join(APP, 'src'), os.path.join(APP, 'mgr_src'),
-           os.path.join(SDK, 'src'), os.path.join(SDK, 'include'),
-           os.path.join(APP, 'overrides.toml'), os.path.join(APP, 'overrides_data_dll.toml'),
-           os.path.join(APP, 'perf_overrides.toml'), os.path.join(APP, 'sa2_manifest.toml'),
-           os.path.join(APP, 'CMakeLists.txt')]
+SOURCES = [os.path.join(APP, 'mgr_src'),
+           os.path.join(APP, 'src', 'renut_engine', 'gpu', 'd3d'),
+           os.path.join(APP, 'src', 'renut_engine', 'gpu', 'banjo_shared_hooks.h'),
+           os.path.join(APP, 'src', 'renut_engine', 'gpu', 'guest'),
+           os.path.join(APP, 'src', 'cpu', 'sa2_hot_copies.h'),
+           os.path.join(SDK, 'src'), os.path.join(SDK, 'include')]
+# Uncompiled diagnostic source must not block MGR direct calls. Do NOT exclude state.cpp: it holds the
+# Renut Direct3D state hooks (247 of them), which compiled guest calls must keep going through.
+EXCLUDED_BASENAMES = frozenset({'mgr_d3d_census.cpp'})
 # Diagnostic builds (e.g. the Direct3D census) list hooks that live outside the scanned sources here, one sub_X per
 # line; an empty or missing file adds nothing. Every run reads it, so a codegen re-run keeps them.
 EXTRA_LIST = os.path.join(ROOT, 'out', 'extra_hooks.txt')
@@ -47,9 +51,12 @@ def hooked():
     for root in SOURCES:
         if os.path.isfile(root):
             paths = [root]
-        else:
+        elif os.path.isdir(root):
             paths = [os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs
-                     if not f.endswith(('.a', '.obj', '.o', '.png', '.jpg', '.bin', '_all.inc', '_all.inc'))]
+                     if f not in EXCLUDED_BASENAMES
+                     and not f.endswith(('.a', '.obj', '.o', '.png', '.jpg', '.bin', '_all.inc'))]
+        else:
+            continue
         for path in paths:
             try:
                 text = open(path, encoding='utf-8', errors='ignore').read()

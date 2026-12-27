@@ -58,6 +58,9 @@ class ObjectTable {
     return result;
   }
 
+  // Same as LookupObject<XObject>, for callers that already hold the object table's lock.
+  object_ref<XObject> LookupObjectAlreadyLocked(X_HANDLE handle);
+
   X_STATUS AddNameMapping(const std::string_view name, X_HANDLE handle);
   void RemoveNameMapping(const std::string_view name);
   X_STATUS GetObjectByName(const std::string_view name, X_HANDLE* out_handle);

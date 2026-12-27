@@ -22,6 +22,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -868,6 +869,20 @@ void D3DDevice_RunCommandBuffer_hook(u32 device_va, u32 command_buffer,
 // render_thread::kMaxFramesAhead ahead.
 constexpr u32 kSa2DeviceOffsetGammaRamp = 15408;  // sa2-nx: SA2's +0x3A9C (the +404 block)
 
+namespace {
+std::mutex g_mgr_swap_displayed_mutex;
+std::condition_variable g_mgr_swap_displayed_cv;
+std::atomic<uint64_t> g_mgr_swap_displayed_seq{0};
+
+void NotifyMgrSwapDisplayed() {
+  {
+    std::lock_guard<std::mutex> lock(g_mgr_swap_displayed_mutex);
+    g_mgr_swap_displayed_seq.fetch_add(1, std::memory_order_release);
+  }
+  g_mgr_swap_displayed_cv.notify_all();
+}
+}  // namespace
+
 // sa2-nx (2026-10-20): the SDK's core layout (system/xthread.cpp).
 REXCVAR_DEFINE_BOOL(sa2_renut_core_layout, true, "SA2/Renderer",
                     "Renut's renderer on the Switch: at the first Swap the guest main thread (SA2's game and drawing "
@@ -877,17 +892,17 @@ REXCVAR_DEFINE_BOOL(sa2_renut_core_layout, true, "SA2/Renderer",
 
 void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 /*parameters*/) {
   // sa2-nx (2026-10-20, sa2_renut_core_layout, the Switch): once, the guest main thread (SA2's game and drawing thread,
-  // about a core of work in City Escape) alone on core 0, the other guest threads on cores 1-2 (preferring 2: the
-  // render thread is pinned to core 1 at a higher priority). Before, every guest thread could run on any core, and at
-  // their priority (0x3B) Horizon time-slices the threads of a core in 10 ms slices.
+  // about a core of work in City Escape) on core 0, the other guest threads on cores 0-2 (preferring 2: the render
+  // thread is pinned to core 1 at a higher priority). Core 0's main thread waits most of the time; letting the
+  // workers and background threads use it gives the CPU-bound scenes a third core without moving the main thread.
   static bool core_layout_done = false;
   if (!core_layout_done) {
     core_layout_done = true;
 #if REX_PLATFORM_SWITCH
     if (REXCVAR_GET(sa2_renut_core_layout)) {
-      const uint32_t moved = RexSetGuestThreadCoreLayout(0, 0x6, 2);
+      const uint32_t moved = RexSetGuestThreadCoreLayout(0, 0x7, 2);
       RGPU_INFO("[renut] sa2_renut_core_layout: the guest main thread on core 0, the other guest threads on cores "
-                  "1-2 ({} threads set)", moved);
+                  "0-2 ({} threads set)", moved);
     }
 #endif
   }
@@ -953,8 +968,10 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 /*parameters*/) {
     // The Xbox vblank handler advanced the latter. With no GPU interrupt, publish
     // completion here, after this frame has consumed its buffers and presented.
     if (completed_swap) {
-      if (auto *displayed = GuestPtr<be_u32>(device_va + 16976))
+      if (auto *displayed = GuestPtr<be_u32>(device_va + 16976)) {
         *displayed = completed_swap;
+        NotifyMgrSwapDisplayed();
+      }
     }
     {
       std::lock_guard lock(State().mutex);
@@ -1433,6 +1450,20 @@ void Sa2SynchronizeToPresentationInterval_hook(u32 device_va, u32 /*immediate*/)
 }
 
 }  // namespace
+
+namespace banjo::renut_gpu {
+
+uint64_t MgrSwapDisplayedSeq() {
+  return g_mgr_swap_displayed_seq.load(std::memory_order_acquire);
+}
+
+void MgrWaitSwapDisplayed(uint64_t seen_seq) {
+  std::unique_lock<std::mutex> lock(g_mgr_swap_displayed_mutex);
+  g_mgr_swap_displayed_cv.wait_for(lock, std::chrono::milliseconds(2),
+                                   [seen_seq] { return g_mgr_swap_displayed_seq.load(std::memory_order_acquire) != seen_seq; });
+}
+
+}  // namespace banjo::renut_gpu
 
 BANJO_RENUT_HOOK_RAW(sub_826B2418) {  // Direct3D_CreateDevice [0x8264DF28]
   Sa2CreateDevice(ctx, base);

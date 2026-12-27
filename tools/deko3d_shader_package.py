@@ -20,13 +20,24 @@ import argparse
 import hashlib
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ZSTD = r'C:\devkitPro\msys2\usr\bin\zstd.exe'
+def _find_zstd():
+    candidates = [os.environ.get('ZSTD', ''),
+                  r'C:\devkitPro\msys2\usr\bin\zstd.exe',
+                  r'C:\msys64\usr\bin\zstd.exe',
+                  shutil.which('zstd') or '']
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return 'zstd'
+
+ZSTD = _find_zstd()
 
 
 def fwd(p):

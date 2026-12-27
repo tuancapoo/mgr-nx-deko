@@ -6,7 +6,9 @@ instruction count and the instructions that matter (exclusive pairs, `dmb`, tabl
 
 It also checks the claims the documentation makes about them and exits 1 when one does not hold:
   - the __atomic lock words use ldaxr / stlxr and run no `dmb` unless g_rex_atomic_legacy_barrier is set (the one
-    `dmb` each has is behind that branch); the legacy __sync forms end with an unconditional `dmb`;
+    `dmb` each has is behind that branch); when the build defines REX_ATOMIC_NO_LEGACY_CHECK (the Switch's cmake
+    flags do) that branch is compiled out and they have none at all; the legacy __sync forms end with an
+    unconditional `dmb`;
   - vperm is one two-register table lookup (tbl with {v, v}); vctsxs is fcvtzs, vctuxs fcvtzu;
   - with -DREX_VMX_HELPERS_X86_FORM the same functions are the longer x86 emulation.
 
@@ -129,12 +131,18 @@ def main():
     def ops(name, table=neon):
         return [op for op, _ in table[name]]
 
+    # mgr-nx-deko: the Switch build defines REX_ATOMIC_NO_LEGACY_CHECK=1 (switch-devkitA64.cmake), compiling the
+    # legacy barrier branch out of the inline atomics and the guest CAS; with it there must be no `dmb` at all.
+    no_legacy_check = any(f.startswith('-DREX_ATOMIC_NO_LEGACY_CHECK') for f in flags)
     for name in ('check_atomic_inc', 'check_atomic_dec', 'check_atomic_cas32', 'check_atomic_cas64',
                  'check_atomic_exchange_add'):
         o = ops(name)
         if 'ldaxr' not in o or 'stlxr' not in o:
             problems.append('%s: no ldaxr / stlxr pair' % name)
-        if o.count('dmb') != 1 or not dmb_is_conditional(neon[name]):
+        if no_legacy_check:
+            if o.count('dmb') != 0:
+                problems.append('%s: has a dmb while REX_ATOMIC_NO_LEGACY_CHECK is defined' % name)
+        elif o.count('dmb') != 1 or not dmb_is_conditional(neon[name]):
             problems.append('%s: its dmb is not only the one behind g_rex_atomic_legacy_barrier' % name)
     for name in ('check_legacy_inc', 'check_legacy_cas32'):
         o = ops(name)

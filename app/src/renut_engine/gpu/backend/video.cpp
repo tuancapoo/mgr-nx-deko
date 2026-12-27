@@ -1047,7 +1047,17 @@ std::string Video::LatencyTrimReport() {
   return detail::LatencyTrimReport();  // atomics: no lock (the game thread's report)
 }
 
-void Video::KickLocked() {
+bool Video::AutoKickDueLocked() {
+  auto &s = State();
+  if (!s.list_open || !IsDeko3D())
+    return false;
+  const uint32_t draws = banjo::renut_gpu::AutoKickDraws();
+  if (!draws || !banjo::renut_gpu::KickSubmitOn() || !banjo::renut_gpu::EagerKicksOn())
+    return false;
+  return s.list_draws >= draws && s.kick_lists_used[s.frame] < VideoState::kKickLists;
+}
+
+void Video::KickLocked(bool auto_kick) {
   auto &s = State();
   if (!s.list_open || !IsDeko3D())
     return;
@@ -1096,9 +1106,12 @@ void Video::KickLocked() {
   }
   // The open list ends here when it holds enough draws; the frame goes on in a kick list of the slot.
   const bool eager = banjo::renut_gpu::EagerKicksOn();
-  if (!banjo::renut_gpu::KickSubmitOn() ||
-      s.list_draws < (eager ? detail::kEagerKickDraws : detail::kKickSubmitDraws) ||
-      s.kick_lists_used[cur] >= (eager ? VideoState::kKickLists : detail::kKickListsAFrame))
+  const uint32_t kick_draws = auto_kick ? banjo::renut_gpu::AutoKickDraws()
+                                        : (eager ? banjo::renut_gpu::EagerKickDraws() : detail::kKickSubmitDraws);
+  const uint32_t kick_lists = auto_kick ? VideoState::kKickLists
+                                        : (eager ? banjo::renut_gpu::EagerKickLists() : detail::kKickListsAFrame);
+  if (!banjo::renut_gpu::KickSubmitOn() || !kick_draws || s.list_draws < kick_draws ||
+      s.kick_lists_used[cur] >= kick_lists)
     return;
   std::unique_ptr<plume::RenderCommandList> &next = s.kick_lists[cur][s.kick_lists_used[cur]];
   if (!next) {
@@ -1125,14 +1138,16 @@ void Video::KickLocked() {
   // next frame's first part as soon as it is recorded.
   // banjo-nx (2026-10-20, banjo_deko3d_eager_kicks): every list at its own kick, so the GPU works while the render
   // thread is still replaying the frame.
-  if (((banjo::renut_gpu::LatencyTrimOn() && !detail::g_trim.sent[cur]) || eager) && s.pending_list) {
+  const bool latency_trim = banjo::renut_gpu::LatencyTrimOn();
+  if (((latency_trim && !detail::g_trim.sent[cur]) || eager) && s.pending_list) {
     if (detail::UseRingCleaner())
       detail::RingCleaner::Instance().Wait(s.pending_ticket);
     else
       s.uploads[cur].Publish();
     detail::LatencyTrim &t = detail::g_trim;
     plume::RenderCommandFence *fence = nullptr;
-    if (t.kick_submits[cur] < VideoState::kKickLists) {
+    // Only signal a kick fence (which flushes GPU L2 in deko3d) when latency_trim will actually wait on it.
+    if (latency_trim && t.kick_submits[cur] < VideoState::kKickLists) {
       std::unique_ptr<plume::RenderCommandFence> &f = t.kick_fences[cur][t.kick_submits[cur]];
       if (!f)
         f = s.device->createCommandFence();

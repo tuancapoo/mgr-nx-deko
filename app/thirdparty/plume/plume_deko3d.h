@@ -306,7 +306,7 @@ namespace plume {
 
     struct Deko3DSwapChain;
 
-    struct Deko3DCommandList : RenderCommandList {
+    struct Deko3DCommandList final : RenderCommandList {
         Deko3DCommandQueue *queue = nullptr;
         Deko3DDevice *device = nullptr;
         DkCmdBuf cmd = nullptr;
@@ -351,6 +351,7 @@ namespace plume {
         DkGpuAddr indexAddress = 0;
         bool descriptorsInvalidated = false;
         uint64_t descriptorEpoch = 0;
+        uint64_t codeEpoch = 0;
         const Deko3DFramebuffer *framebuffer = nullptr;
         // Bound textures: the handles last bound per graphics stage, and the buffer the shared constants were last
         // found in (GPU range and CPU address).

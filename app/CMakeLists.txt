@@ -99,6 +99,7 @@ if(MGR_NATIVE_RENDERER)
         src/me/native/sa2_native_glue.cpp
         src/me/sa2_render_mode.cpp
         src/cpu/sa2_enhancements.cpp
+        src/cpu/sa2_gpu_boost.cpp
         src/cpu/sa2_codegen_checks.cpp
         src/cpu/sa2_forms_selfcheck.cpp)
     if(NOT REXGLUE_PLATFORM_SWITCH)
@@ -177,8 +178,18 @@ if(MGR_RENUT_RENDERER)
             src/profiler/sa2_thread_cycles_pc.cpp
             src/me/sa2_render_mode.cpp
             src/cpu/sa2_enhancements.cpp
+            src/cpu/sa2_gpu_boost.cpp
             src/cpu/sa2_codegen_checks.cpp
             src/cpu/sa2_forms_selfcheck.cpp)
+        set(_mgr_codegen_label "classic codegen")
+        set(_mgr_codegen_label_file "${CMAKE_CURRENT_SOURCE_DIR}/generated/codegen_flavor.txt")
+        if(EXISTS "${_mgr_codegen_label_file}")
+            file(READ "${_mgr_codegen_label_file}" _mgr_codegen_label)
+            string(STRIP "${_mgr_codegen_label}" _mgr_codegen_label)
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_mgr_codegen_label_file}")
+        endif()
+        set_source_files_properties(src/cpu/sa2_enhancements.cpp PROPERTIES
+            COMPILE_DEFINITIONS "SA2_BUILD_FLAVOR=\"${_mgr_codegen_label}\"")
     endif()
     target_include_directories(sa2 PRIVATE src src/me src/me/native "${REXSDK_DIR}/src/core")
     include(cmake/mgr_renut_gpu.cmake)
@@ -188,13 +199,18 @@ if(REXGLUE_PLATFORM_SWITCH)
     # Full codegen makes unhooked calls direct. Optimize those calls across the
     # generated translation units, preserving guest floating-point semantics.
     option(MGR_SWITCH_LTO "LTO for MGR game code and native renderer" ON)
-    set(MGR_SWITCH_LTO_JOBS "2" CACHE STRING "Parallel Switch LTO link jobs")
+    set(MGR_SWITCH_LTO_JOBS "4" CACHE STRING "Parallel Switch LTO link jobs")
     target_compile_definitions(sa2 PRIVATE XXH_FORCE_MEMORY_ACCESS=0)
+    if(TARGET renut_xxhash)
+        target_compile_definitions(renut_xxhash PRIVATE XXH_FORCE_MEMORY_ACCESS=0)
+    endif()
     if(MGR_SWITCH_LTO)
         set(_mgr_lto_targets sa2_recomp sa2)
-        if(TARGET mgr_renut_gpu)
-            list(APPEND _mgr_lto_targets mgr_renut_gpu)
-        endif()
+        foreach(_mgr_extra_lto mgr_renut_gpu plume renut_xxhash renut_zstd renut_smolv)
+            if(TARGET ${_mgr_extra_lto})
+                list(APPEND _mgr_lto_targets ${_mgr_extra_lto})
+            endif()
+        endforeach()
         foreach(_mgr_lto_target IN LISTS _mgr_lto_targets)
             target_compile_options(${_mgr_lto_target} PRIVATE -flto -fno-fat-lto-objects -fipa-pta)
         endforeach()
@@ -210,7 +226,7 @@ if(REXGLUE_PLATFORM_SWITCH)
         target_link_options(sa2 PRIVATE "-Wl,--section-ordering-file=${_mgr_hot_order}")
         set_property(TARGET sa2 APPEND PROPERTY LINK_DEPENDS "${_mgr_hot_order}")
     endif()
-    target_compile_options(sa2_recomp PRIVATE -ffp-contract=off -fno-strict-aliasing)
+    target_compile_options(sa2_recomp PRIVATE -ffp-contract=off -fno-strict-aliasing -fno-math-errno -fomit-frame-pointer)
     # One startup-only function registers ~85k guest functions. GCC's -O3
     # optimization of that single basic block consumed >7 GB on the host.
     # Keep gameplay code optimized and compile only the registration list at O0.

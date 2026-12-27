@@ -47,6 +47,7 @@ struct Latched {
   bool depth_words_view = false;
   bool tess_spec = false;
   bool alpha_spec = false;
+  bool alpha_off_spec = true;
   bool draw_resolves = false;
   bool resolve_skip = false;
   bool depth_words_lazy = false;
@@ -65,6 +66,7 @@ struct Latched {
   bool alpha_to_mask_test = false;
   bool blend_skip = false;
   bool exact_streams = false;
+  bool exact_sample = false;  // banjo-nx: sampled ExactHash + full background verification (A/B target 20)
   bool keep_gpu_written = false;
   bool poison_slots = false;
   bool shared_dedupe = false;
@@ -143,6 +145,9 @@ void CountSharedConstants(bool reused);
 // enhancement but the exact rule: no master switch. Counted for the [renut] report: checks, bytes hashed, stale copies
 // caught (and, with the key off, the ones Renut's background check found after the fact).
 inline bool ExactStreamsOn() { return Latch().exact_streams && g_ab_off.load(std::memory_order_relaxed) != 6; }
+// banjo_renut_exact_sample: banjo_renut_exact_streams' cheaper sampled check (A/B target 20); the background verifier
+// still hashes the whole stream every kCacheVerifyFrames frames.
+inline bool ExactSampleOn() { return Latch().exact_sample && g_ab_off.load(std::memory_order_relaxed) != 20; }
 void CountExactCheck(uint64_t bytes, bool stale, bool repeat_in_frame);
 void CountKick();        // a KickOff reached the render thread (FlushVertexFillsLocked)
 void CountDrawKind(bool depth_only, bool depth_only_plain, bool writes_nothing, bool partial_mask);  // package 28
@@ -224,6 +229,10 @@ bool Deko3DBarrierMergeOn();
 bool Deko3DBarrierLeanOn();
 // banjo_deko3d_alpha_spec (2026-10-18): the alpha test's function in the pipeline key (constant 903).
 inline bool AlphaSpecOn() { return Latch().alpha_spec; }
+// banjo_deko3d_alpha_off_spec: only a disabled alpha test (function 7, Always) is specialized (constant
+// 903 = 8), so its compare/discard compiles away for opaque depth-writing draws. Draws with alpha test
+// enabled keep the generic runtime-function variant (903 = 0).
+inline bool AlphaOffSpecOn() { return Latch().alpha_off_spec; }
 // banjo_deko3d_tess_spec / banjo_deko3d_vs_outputs (2026-10-18): constants 904 and 905 of the deko3d shaders.
 inline bool TessSpecOn() { return Latch().tess_spec; }
 bool Deko3DVsOutputsOn();
@@ -250,6 +259,11 @@ bool SkinOnceOn();
 // banjo_deko3d_eager_kicks (2026-10-20, input latency A/B): kick lists of 100 draws, up to 6 a frame, each submitted at
 // its own kick (backend/video.cpp KickLocked); false in the off half of the in-run A/B (target 18).
 bool EagerKicksOn();
+// banjo_deko3d_eager_kick_draws / _lists: the sizes of the eager kick lists (clamped).
+uint32_t EagerKickDraws();
+uint32_t EagerKickLists();
+// banjo_deko3d_auto_kick_draws: the render thread submits its open list after this many draws (0 = off).
+uint32_t AutoKickDraws();
 // (banjo_late_input_gpu removed 2026-10-20: false slack where frames just hold their rate, banjo-nx's console runs.)
 void CountSkinOnce(uint32_t kind);
 // 2026-10-20: a texture bind whose fetch constant has an exponent adjust (not applied by Renut).

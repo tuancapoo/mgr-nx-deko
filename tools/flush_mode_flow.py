@@ -294,15 +294,30 @@ def addresses_in_image(path, wanted):
 
 def addresses_in_text(folders, tomls):
     found = set()
+    # SA2-only / diagnostic sources that the MGR target does not compile. Keep state.cpp: it contains
+    # Renut's compiled Direct3D state hooks.
+    excluded_files = {'mgr_d3d_census.cpp', 'sa2_hot_guest.cpp', 'sa2_gpu_wait.cpp',
+                      'sa2_me_hooks.cpp', 'sa2_d3d_trace.cpp', 'sa2_api_draw.cpp', 'sa2_api_clear.cpp',
+                      'sa2_api_resolve.cpp', 'sa2_d3d_api.cpp'}
     for folder in folders:
-        for d, _, names in os.walk(folder):
+        if not os.path.exists(folder):
+            continue
+        if os.path.isfile(folder):
+            text = open(folder, encoding='utf-8', errors='ignore').read()
+            found.update(int(x, 16) for x in ADDRESS.findall(text))
+            continue
+        for d, dirs, names in os.walk(folder):
+            dirs[:] = [x for x in dirs if x != 'hot']
             for name in names:
+                if name in excluded_files:
+                    continue
                 if name.endswith(('.cpp', '.h', '.inc', '.hpp', '.c')):
                     text = open(os.path.join(d, name), encoding='utf-8', errors='ignore').read()
                     found.update(int(x, 16) for x in ADDRESS.findall(text))
+    excluded_tomls = {'perf_overrides.toml', 'codegen_flavor.toml', 'overrides.toml', 'overrides_data_dll.toml'}
     if tomls and os.path.isdir(tomls):
         for name in os.listdir(tomls):
-            if name.endswith('.toml'):
+            if name.endswith('.toml') and name not in excluded_tomls:
                 text = open(os.path.join(tomls, name), encoding='utf-8', errors='ignore').read()
                 found.update(int(x, 16) for x in ADDRESS.findall(text))
     return found
@@ -313,7 +328,9 @@ def main():
     ap.add_argument('--gen', required=True, help='generated folder (*_recomp.N.cpp and *_pch.h)')
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap.add_argument('--image', help="the code generator's image dump: enables the entry modes")
-    ap.add_argument('--sources', nargs='*', default=[os.path.join(root, 'app', 'src'), os.path.join(root, 'sdk', 'src'),
+    ap.add_argument('--sources', nargs='*', default=[os.path.join(root, 'app', 'mgr_src'),
+                                                     os.path.join(root, 'app', 'src'),
+                                                     os.path.join(root, 'sdk', 'src'),
                                                      os.path.join(root, 'sdk', 'include')])
     ap.add_argument('--tomls', default=os.path.join(root, 'app'))
     ap.add_argument('--check', action='store_true')

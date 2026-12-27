@@ -1121,7 +1121,9 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable, uint64_t in
     }
   } else {
     if (timeout_ms == 0) {
-      if (priority_ <= rex::thread::ThreadPriority::kBelowNormal) {
+      // priority_ stores the Xbox 360 raw priority increment (0 = normal, negative = below normal).
+      // Do not compare against POSIX ThreadPriority::kBelowNormal (which is 8, making 0 <= 8 always true!).
+      if (priority_ < 0) {
         rex::thread::Sleep(std::chrono::microseconds(100));
       } else {
         rex::thread::MaybeYield();

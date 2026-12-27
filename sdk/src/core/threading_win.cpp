@@ -51,6 +51,7 @@ void raise_thread_name_exception(HANDLE thread, const std::string& name) {
   if (!IsDebuggerPresent()) {
     return;
   }
+#if defined(_MSC_VER)
   THREADNAME_INFO info;
   info.dwType = 0x1000;
   info.szName = name.c_str();
@@ -61,6 +62,12 @@ void raise_thread_name_exception(HANDLE thread, const std::string& name) {
                    reinterpret_cast<ULONG_PTR*>(&info));
   } __except (EXCEPTION_EXECUTE_HANDLER) {  // NOLINT
   }
+#else
+  // Non-MSVC Windows toolchains (clang-mingw) have no SEH __try/__except to catch the legacy
+  // thread-name exception; SetThreadDescription has already named the thread, so skip the fallback.
+  (void)thread;
+  (void)name;
+#endif
 }
 
 static void set_thread_name_impl(HANDLE thread, const std::string_view name) {

@@ -176,9 +176,10 @@ void DumpShaderObject(const uint8_t* base, uint32_t object, bool vertex) {
 // Draw-time shader load (FlushState's shader part, called from every Draw*).
 REX_EXTERN(__imp__sub_826CB580);
 REX_HOOK_RAW(sub_826CB580) {
+  const bool dump_shaders = REXCVAR_GET(mgr_dump_shaders);
+#if MGR_NATIVE_RENDERER
   const uint32_t device = ctx.r3.u32;
-  if (REXCVAR_GET(mgr_dump_shaders) && !(device >= 0x40000000 && device < 0x7F000000)) {
-    // Diagnostic: a "device" outside the main heap (a recorded command buffer's context?) is skipped below.
+  if (dump_shaders && !(device >= 0x40000000 && device < 0x7F000000)) {
     static std::mutex m;
     static std::unordered_set<uint32_t> seen;
     std::lock_guard lock(m);
@@ -187,15 +188,31 @@ REX_HOOK_RAW(sub_826CB580) {
   }
   if (device >= 0x40000000 && device < 0x7F000000) {
     const uint32_t vs = Load32(base, device + kDeviceVertexShader), ps = Load32(base, device + kDevicePixelShader);
-    DumpShaderObject(base, vs, true);
-    DumpShaderObject(base, ps, false);
-#if MGR_NATIVE_RENDERER
+    if (dump_shaders) [[unlikely]] {
+      DumpShaderObject(base, vs, true);
+      DumpShaderObject(base, ps, false);
+    }
     if (!me::native::ShaderObjectsFinished(vs, ps)) {
       me::native::NoteShaderObject(base, vs, true);
       me::native::NoteShaderObject(base, ps, false);
     }
-#endif
   }
+#else
+  if (dump_shaders) [[unlikely]] {
+    const uint32_t device = ctx.r3.u32;
+    if (!(device >= 0x40000000 && device < 0x7F000000)) {
+      static std::mutex m;
+      static std::unordered_set<uint32_t> seen;
+      std::lock_guard lock(m);
+      if (seen.size() < 16 && seen.insert(device).second)
+        REXLOG_WARN("[shaders] shader load with device {:08X} outside 40000000-7F000000: skipped", device);
+    } else {
+      const uint32_t vs = Load32(base, device + kDeviceVertexShader), ps = Load32(base, device + kDevicePixelShader);
+      DumpShaderObject(base, vs, true);
+      DumpShaderObject(base, ps, false);
+    }
+  }
+#endif
   __imp__sub_826CB580(ctx, base);
 }
 
@@ -256,13 +273,17 @@ REX_HOOK_RAW(sub_826B3510) {  // D3DDevice_Swap
 REX_EXTERN(__imp__sub_826BCD40);
 REX_HOOK_RAW(sub_826BCD40) {  // D3DDevice_DrawIndexedVertices
 #if SA2_RENUT_RENDERER
-  if (banjo::renut_gpu::Active() && REXCVAR_GET(mgr_renut_diag_original_draw)) {
-    const PPCContext arguments = ctx;
-    __imp__sub_826BCD40(ctx, base);
-    ctx = arguments;
+  static const bool diag_original_draw = REXCVAR_GET(mgr_renut_diag_original_draw);
+  if (banjo::renut_gpu::Active()) {
+    if (diag_original_draw) [[unlikely]] {
+      const PPCContext arguments = ctx;
+      __imp__sub_826BCD40(ctx, base);
+      ctx = arguments;
+    }
+    renut_native_sub_826BCD40(ctx, base);
+    return;
   }
 #endif
-  SA2_RENUT_YIELD_SHARED(sub_826BCD40);
 #if MGR_NATIVE_RENDERER
   auto direct = MgrDirectSupported(base) ? me::native::BeginDrawDirect(base, ctx.r3.u32) : me::native::DrawDirect{};
   me::native::NoteDrawCall(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, &direct);
@@ -276,13 +297,17 @@ REX_HOOK_RAW(sub_826BCD40) {  // D3DDevice_DrawIndexedVertices
 REX_EXTERN(__imp__sub_826BC928);
 REX_HOOK_RAW(sub_826BC928) {  // D3DDevice_DrawVertices
 #if SA2_RENUT_RENDERER
-  if (banjo::renut_gpu::Active() && REXCVAR_GET(mgr_renut_diag_original_draw)) {
-    const PPCContext arguments = ctx;
-    __imp__sub_826BC928(ctx, base);
-    ctx = arguments;
+  static const bool diag_original_draw = REXCVAR_GET(mgr_renut_diag_original_draw);
+  if (banjo::renut_gpu::Active()) {
+    if (diag_original_draw) [[unlikely]] {
+      const PPCContext arguments = ctx;
+      __imp__sub_826BC928(ctx, base);
+      ctx = arguments;
+    }
+    renut_native_sub_826BC928(ctx, base);
+    return;
   }
 #endif
-  SA2_RENUT_YIELD_SHARED(sub_826BC928);
 #if MGR_NATIVE_RENDERER
   auto direct = MgrDirectSupported(base) ? me::native::BeginDrawDirect(base, ctx.r3.u32) : me::native::DrawDirect{};
   me::native::NoteDrawCall(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, &direct);
@@ -322,20 +347,31 @@ REX_HOOK_RAW(sub_826CA690) {
 #endif
 
 // GPU wait without spinning (porting-guide.md 9.5). The engine's sub_8278E640 loops on sub_826B2FC0 (r3 = the ring
-// state, r4 = an 12-byte out record: [8] = device+16968 - device+16976) until [8] is 0 or -1, calling it ~2.8 million
-// times a frame on the PC (the busiest thread, 91 % of a core). After the original, when the loop is going to go round
-// again, the thread sleeps briefly instead of spinning; the values the caller reads are the original's.
-REXCVAR_DEFINE_BOOL(mgr_gpu_wait_sleep, false, "MGR",
-                    "The engine's GPU wait (sub_8278E640 -> sub_826B2FC0) sleeps 50 us per round instead of spinning");
-REXCVAR_DEFINE_INT32(mgr_gpu_wait_sleep_us, 50, "MGR", "Sleep per round of the engine's GPU wait, microseconds");
+// state, r4 = a 12-byte out record: [8] = device+16968 - device+16976) until [8] is 0 or -1, calling it ~2.8 million
+// times a frame when spinning. Under reNut, wait on the swap-displayed condvar signaled right after Video::Present()
+// advances device+16976 (zero CPU burn and immediate wakeup); otherwise fall back to a brief sleep.
+REXCVAR_DEFINE_BOOL(mgr_gpu_wait_sleep, true, "MGR",
+                    "The engine's GPU wait (sub_8278E640 -> sub_826B2FC0) blocks until swap completion instead of spinning");
+REXCVAR_DEFINE_INT32(mgr_gpu_wait_sleep_us, 50, "MGR", "Fallback sleep per round of the engine's GPU wait, microseconds");
 
 REX_EXTERN(__imp__sub_826B2FC0);
 REX_HOOK_RAW(sub_826B2FC0) {
   const uint32_t record = ctx.r4.u32;
+#if SA2_RENUT_RENDERER
+  const bool renut_active = banjo::renut_gpu::Active();
+  const uint64_t swap_seq = renut_active ? banjo::renut_gpu::MgrSwapDisplayedSeq() : 0;
+#endif
   __imp__sub_826B2FC0(ctx, base);
-  if (REXCVAR_GET(mgr_gpu_wait_sleep)) {
+  const bool wait_enabled = REXCVAR_GET(mgr_gpu_wait_sleep);
+  if (wait_enabled) {
     const uint32_t pending = Load32(base, record + 8);
     if (pending + 1u >= 2u) {
+#if SA2_RENUT_RENDERER
+      if (renut_active) {
+        banjo::renut_gpu::MgrWaitSwapDisplayed(swap_seq);
+        return;
+      }
+#endif
       std::this_thread::sleep_for(std::chrono::microseconds(REXCVAR_GET(mgr_gpu_wait_sleep_us)));
     }
   }

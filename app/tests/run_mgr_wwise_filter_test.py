@@ -17,7 +17,18 @@ args = ap.parse_args()
 args.output.mkdir(parents=True, exist_ok=True)
 source = root / 'app/generated/default/sa2_recomp.231.cpp'
 text = source.read_text(encoding='utf-8')
-body = text.split('DEFINE_REX_FUNC(sub_825B4070) {', 1)[1].split('\n}\n', 1)[0]
+marker = 'DEFINE_REX_FUNC(sub_825B4070) {'
+if marker not in text:
+    # The codegen splits the generated functions across several sa2_recomp.N.cpp files; find the leaf's file.
+    for candidate in sorted((root / 'app/generated/default').glob('sa2_recomp.*.cpp')):
+        candidate_text = candidate.read_text(encoding='utf-8')
+        if marker in candidate_text:
+            source, text = candidate, candidate_text
+            break
+    else:
+        raise RuntimeError(f'sub_825B4070 not found in app/generated/default/sa2_recomp.*.cpp (looked at {source})')
+print('Generated source:', source.relative_to(root))
+body = text.split(marker, 1)[1].split('\n}\n', 1)[0]
 oracle = 'void OriginalFilter(PPCContext& ctx, uint8_t* base) {' + body + '\n}\n'
 (args.output / 'mgr_wwise_filter_oracle.inc').write_text(oracle, encoding='utf-8')
 print('Generated oracle SHA256:', hashlib.sha256(oracle.encode()).hexdigest(), flush=True)
