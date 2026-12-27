@@ -25,6 +25,10 @@ inline bool Active() {
   return a ? a > 0 : detail::LatchActive();
 }
 
+// Event-driven wakeup for MGR's swap-completion wait (sub_8278E640 -> sub_826B2FC0).
+uint64_t MgrSwapDisplayedSeq();
+void MgrWaitSwapDisplayed(uint64_t seen_seq);
+
 }  // namespace banjo::renut_gpu
 
 // Renut's hook at an address banjo-nx does not hook.

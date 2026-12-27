@@ -158,6 +158,7 @@ struct DkshCache {
   std::unordered_map<uint64_t, std::pair<long, uint32_t>> index;  // key -> offset of the DKSH, size
   long end = 0;  // the end of the last whole record: where the next one is written
   bool read_only = false;  // a write failed: no more records
+  bool defer_fsync = false;  // batched during startup prewarm (SaveShaderCache flushes at the end)
   uint64_t added = 0, hits = 0, misses = 0;
   std::string path;
 };
@@ -368,9 +369,9 @@ void InstallShaderCache() {
         if (std::fseek(c.file, c.end, SEEK_SET) == 0 &&
             std::fwrite(record.data(), 1, record.size(), c.file) == record.size() && std::fflush(c.file) == 0) {
           // peggle2-nx (2026-10-20): fflush only hands the record to the FS service; fsync (libnx: fsFileFlush) has it
-          // written out. Without it the last records stayed in Ryujinx's file buffer and were lost when the process was
-          // closed (every run compiled the same variant again: 8 of 9 records in the file). Once per new record.
-          fsync(fileno(c.file));
+          // written out. During startup prewarm, fsync every 64 shaders and once at the end in SaveShaderCache().
+          if (!c.defer_fsync || ((c.added + 1) & 63u) == 0)
+            fsync(fileno(c.file));
           c.index[key] = {c.end + 12, size};
           c.end += long(record.size());
           c.added++;
@@ -402,6 +403,10 @@ bool PrewarmGameShaders(plume::RenderDevice *device, const std::function<void(co
   state.total = uint32_t(hashes.size());
   progress(state);
   const plume::Deko3DStats &st = plume::GetDeko3DStats();
+  {
+    std::lock_guard<std::mutex> lock(g_cache.mutex);
+    g_cache.defer_fsync = true;
+  }
   for (const uint64_t hash : hashes) {
     const uint64_t compiles = st.shaderCompiles;
     if (auto shader = CreateGameShader(device, hash)) {
@@ -413,6 +418,10 @@ bool PrewarmGameShaders(plume::RenderDevice *device, const std::function<void(co
     state.compiled += st.shaderCompiles != compiles ? 1 : 0;
     ++state.done;
     progress(state);
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_cache.mutex);
+    g_cache.defer_fsync = false;
   }
   SaveShaderCache();
   REXLOG_INFO("[deko3d] startup preparation: {} shaders, {} compiled now (not in the DKSH cache), {} failed",

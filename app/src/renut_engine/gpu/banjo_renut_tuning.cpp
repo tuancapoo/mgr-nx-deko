@@ -5,6 +5,7 @@
 #include "renut_engine/display_sync.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
 #include "renut_engine/gpu/banjo_renut_record.h"
+#include "renut_engine/gpu/sa2_line_compare.h"
 #if defined(PLUME_DEKO3D)
 #include "renut_engine/gpu/banjo_renut_deko3d.h"
 #endif
@@ -18,6 +19,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <cstring>
+#include <vector>
 
 #include <rex/platform.h>
 
@@ -125,6 +128,11 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_alpha_spec, false, "Banjo/Enhancements",
                     "constant 903 of the deko3d shaders): a draw without the alpha test has no compare and no discard "
                     "in its pixel shader, and the GPU tests depth before shading. Same pixels. sa2-nx: off by default "
                     "(SA2's textures sampled wrong with it in Ryujinx; docs/renut-renderer.md)");
+REXCVAR_DEFINE_BOOL(banjo_deko3d_alpha_off_spec, true, "Banjo/Enhancements",
+                    "deko3d renderer: specialize only the disabled alpha test (constant 903 = 8, Always). The compare "
+                    "and discard compile away, so opaque draws that write depth keep the GPU's early depth test. "
+                    "Alpha-tested draws keep the runtime function (903 = 0). The 903 = 8 and combined 909 variants are "
+                    "prewarmed by tools/mgr_variant_prewarm.py");
 REXCVAR_DEFINE_BOOL(banjo_deko3d_tess_spec, true, "Banjo/Enhancements",
                     "deko3d renderer (2026-10-18): a pipeline that is not a tessellated draw's gives its vertex shader "
                     "the patch kind 0 as specialization constant 904: the tessellation code goes. No new pipelines. "
@@ -185,6 +193,29 @@ REXCVAR_DEFINE_BOOL(banjo_renut_diag_null_ps, false, "Banjo/Diagnostics",
 // sa2-nx (2026-10-20): on by default in SA2 (the user's call: Banjo's latency set).
 REXCVAR_DEFINE_BOOL(banjo_deko3d_eager_kicks, true, "Banjo/Enhancements",
                     "Input latency A/B (2026-10-20): the frame goes to the GPU in more, earlier parts: a command list ends at a game kick once it holds 100 draws (not 200, at most 6 a frame, not 3) and goes to the GPU at that kick (its upload memory cleaned first), not at the next one. At the frame cap the GPU then works while the render thread is still replaying the frame instead of mostly after the present: the frame is done sooner after its controller read (the [latency] line's \"input -> GPU done\"). The same commands in the same order (configs/banjo_deko3d_eager_kicks_ab.toml; in-run A/B target 18)");
+REXCVAR_DEFINE_INT32(banjo_deko3d_eager_kick_draws, 100, "Banjo/Enhancements",
+                     "banjo_deko3d_eager_kicks: draws per eager kick list (32-4096). Larger lists mean fewer GPU "
+                     "submissions and fewer restarts of the cached-stream content checks in draw-heavy frames.");
+REXCVAR_DEFINE_INT32(banjo_deko3d_eager_kick_lists, 6, "Banjo/Enhancements",
+                     "banjo_deko3d_eager_kicks: most eager kick lists a frame may use (1-6). Fewer lists trade GPU "
+                     "overlap and input latency for less per-kick CPU work.");
+REXCVAR_DEFINE_INT32(banjo_deko3d_auto_kick_draws, 0, "Banjo/Enhancements",
+                     "banjo_deko3d_eager_kicks: the renderer ends and submits its current command list on its own "
+                     "after this many draws (64-4096; 0 = off), up to 6 extra lists a frame, without waiting for a "
+                     "game kick. The GPU then works while the render thread is still replaying the frame instead of "
+                     "receiving most of it only at Present; this is what lets CPU replay and GPU work overlap in "
+                     "draw-heavy scenes (Blade Mode cut pieces). No new stream-check interval is started.")
+    .range(0, 4096);
+REXCVAR_DEFINE_BOOL(mgr_startup_bench, false, "MGR",
+                    "Diagnostic: at the 180th game frame, run a one-off CPU microbenchmark on the game thread "
+                    "(content-hash throughput, the 40x64-byte line compare of the draw snapshots, memcpy and memcmp) "
+                    "and log the results as [bench] lines. No gameplay is needed; the lines need log_level = \"info\".");
+REXCVAR_DEFINE_INT32(banjo_renut_stats_s, 10, "Banjo/Diagnostics",
+                     "Seconds between the [renut] statistics lines (the game-thread fps, render-thread and GPU "
+                     "times, draws and cached-stream counts; 1-60). Use 1 or 2 to see the exact seconds a drop "
+                     "starts and recovers: each line then also reports the interval's worst frame time and how "
+                     "many frames were over 20 ms (under 50 fps), 33 ms (under 30 fps) and 50 ms (under 20 fps).")
+    .range(1, 60);
 REXCVAR_DEFINE_BOOL(banjo_deko3d_skin_once, false, "Banjo/Enhancements",
                     "GPU A/B (2026-10-20): the fur's skinned meshes (tools/skinonce_shaders.txt) skinned once a frame: a part's first draw of the frame writes each vertex's three skinned matrix rows to a buffer (constant 913, shared word v[84].z = 1), its other shells read them there (= 2) instead of loading 12 bone rows and blending them (the vertex shader about half as long). Only where every input of the skinning is the same draw for draw (shaders, index and vertex buffers, bone data and its constants); the same rows, bit for bit, so the same pixels (configs/banjo_deko3d_skin_once_on.toml; in-run A/B target 17)");
 REXCVAR_DEFINE_BOOL(banjo_deko3d_light_branch, false, "Banjo/Enhancements",
@@ -384,11 +415,11 @@ REXCVAR_DEFINE_INT32(banjo_renut_ab_target, 0, "Banjo",
                      "banjo_gpu_tess_grid; 10 none (was banjo_renut_check_worker, removed in package 28b); 11 banjo_gpu_depth_only; 12 banjo_gpu_output_trim; 13 "
                      "banjo_gpu_depth_words_view; 14 banjo_renut_record_worker; 15 banjo_deko3d_light_branch, 16 "
                      "banjo_deko3d_gpr32 and 17 banjo_deko3d_skin_once (2026-10-20: the key on; the off half's "
-                     "pipelines are built without its constant); 18 banjo_deko3d_eager_kicks (19, banjo_late_input_gpu, "
-                     "removed). The part is "
-                     "switched off and on every banjo_renut_ab_s seconds; the \"[renut A/B]\" line every 10 s gives "
-                     "both halves' frame rate, render thread and GPU time")
-    .range(0, 18);
+                     "pipelines are built without its constant); 18 banjo_deko3d_eager_kicks; 19 "
+                     "banjo_deko3d_auto_kick_draws; 20 banjo_renut_exact_sample. The part is "
+                     "switched off and on every banjo_renut_ab_s seconds; the \"[renut A/B]\" line every "
+                     "banjo_renut_stats_s seconds gives both halves' frame rate, render thread and GPU time")
+    .range(0, 20);
 REXCVAR_DEFINE_INT32(banjo_renut_ab_s, 4, "Banjo", "Renut's renderer: the half-period of banjo_renut_ab_target, in seconds")
     .range(1, 60);
 REXCVAR_DEFINE_BOOL(banjo_renut_push_point_only, true, "Banjo/Enhancements",
@@ -422,6 +453,13 @@ REXCVAR_DEFINE_BOOL(banjo_renut_exact_streams, true, "Banjo",
                     "every 4 frames, after which a rewritten range could draw from its old copy for about 5 frames. "
                     "The exact rule (banjo-nx's renderer proves its persistent vertex blocks the same way); not under "
                     "a master switch");
+REXCVAR_DEFINE_BOOL(banjo_renut_exact_sample, false, "Banjo",
+                    "banjo_renut_exact_streams' sampled variant: the render thread hashes five 64-byte blocks of a "
+                    "cached stream (320 bytes; the whole stream when it is 1 KB or less) on its first use in an interval "
+                    "instead of the whole stream, and the background verifier still hashes the whole stream every "
+                    "kCacheVerifyFrames frames. A rewrite that misses the samples is caught there within the same few "
+                    "frames as with banjo_renut_exact_streams off. In-run A/B target 20. Off: the whole stream on the "
+                    "render thread (the old exact rule)");
 #if REX_PLATFORM_SWITCH
 constexpr bool kMemoryPolicyDefault = true;
 #else
@@ -602,6 +640,9 @@ struct Stats {
   int half = 1;            // the half now running (the render thread applies it)
   int applied = -1;        // the half the render thread applied last
   std::chrono::steady_clock::time_point half_start{};
+  // banjo_renut_stats_s (2026-12-27): the frame times of this report interval, at the Swap.
+  double max_frame_ms = 0.0;
+  uint64_t over_20ms = 0, over_33ms = 0, over_50ms = 0;
 };
 Stats g_stats;
 
@@ -624,6 +665,8 @@ const char *AbName(int target) {
   case 16: return "banjo_deko3d_gpr32";
   case 17: return "banjo_deko3d_skin_once";
   case 18: return "banjo_deko3d_eager_kicks";
+  case 19: return "banjo_deko3d_auto_kick_draws";
+  case 20: return "banjo_renut_exact_sample";
   default: return "none";
   }
 }
@@ -652,6 +695,71 @@ void AbApply(int target, bool on) {
 
 }  // namespace
 
+// banjo-nx (2026-12-27, mgr_startup_bench): a one-off CPU microbenchmark on the game thread, so the renderer's CPU
+// hot spots (the cached-stream content hashes, the 40x64-byte line compare of CaptureDelta and the copies) can be
+// measured on the console without reaching a heavy scene. Results in "[bench]" log lines (log_level = "info").
+static void RunStartupBench() {
+  using Clock = std::chrono::steady_clock;
+  const auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+  constexpr unsigned kDeviceBytes = 13088;  // d3d::kDeviceSnapshotSize
+  std::vector<uint8_t> a(2u << 20, 0x5A), b(2u << 20, 0x5A);
+  volatile uint64_t sink = 0;
+  for (unsigned i = 0; i < 32; ++i)
+    sink = sink + ContentHash64(a.data(), 65536, i);  // warm the caches
+  REXLOG_INFO("[bench] startup CPU microbenchmark on the game thread: pmull={}, 2 MB buffers", int(g_pmull_hash));
+  const auto hash_bench = [&](size_t size, unsigned iters) {
+    uint64_t acc = 0;
+    const auto t0 = Clock::now();
+    for (unsigned i = 0; i < iters; ++i)
+      acc += ContentHash64(a.data(), size, i);
+    const double took = ms(Clock::now() - t0);
+    sink = sink + acc;
+    const double mb = double(size) * double(iters) / (1024.0 * 1024.0);
+    REXLOG_INFO("[bench] content hash {} B x {}: {:.2f} ms total, {:.0f} ns/call, {:.0f} MB/s", size, iters, took,
+                took * 1e6 / double(iters), mb / (took / 1000.0));
+  };
+  hash_bench(4096, 16384);
+  hash_bench(65536, 1024);
+  hash_bench(1048576, 64);
+  const auto line_bench = [&](const char *name, unsigned bytes, unsigned iters) {
+    uint64_t acc = 0;
+    const unsigned lines = bytes / 64;
+    const auto t0 = Clock::now();
+    for (unsigned i = 0; i < iters; ++i)
+      for (unsigned l = 0; l < lines; ++l)
+        acc += sa2::renut::Line64Differs(a.data() + l * 64, b.data() + l * 64, true) ? 1 : 0;
+    const double took = ms(Clock::now() - t0);
+    sink = sink + acc;
+    const double us = took * 1000.0 / double(iters);
+    REXLOG_INFO("[bench] {} ({} B, {} line64 compares): {:.1f} us/call, {:.2f} ms per 2000 calls", name, bytes, lines,
+                us, us * 2000.0 / 1000.0);
+  };
+  line_bench("line compare 40 chunks", 40 * 64, 65536);
+  line_bench("line compare full device", kDeviceBytes, 16384);
+  {
+    uint64_t acc = 0;
+    const auto t0 = Clock::now();
+    for (unsigned i = 0; i < 16384; ++i) {
+      std::memcpy(b.data(), a.data(), kDeviceBytes);
+      acc += b[kDeviceBytes - 1];
+    }
+    const double took = ms(Clock::now() - t0);
+    sink = sink + acc;
+    REXLOG_INFO("[bench] memcpy {} B: {:.1f} us/call, {:.1f} GB/s", kDeviceBytes, took * 1000.0 / 16384.0,
+                double(kDeviceBytes) * 16384.0 / (took / 1000.0) / 1e9);
+  }
+  {
+    uint64_t acc = 0;
+    const auto t0 = Clock::now();
+    for (unsigned i = 0; i < 65536; ++i)
+      acc += std::memcmp(a.data(), b.data(), 40 * 64);
+    const double took = ms(Clock::now() - t0);
+    sink = sink + acc;
+    REXLOG_INFO("[bench] memcmp 2560 B: {:.1f} us/call", took * 1000.0 / 65536.0);
+  }
+  REXLOG_INFO("[bench] done");
+}
+
 void StatsGameFrame() {
   const auto now = std::chrono::steady_clock::now();
   std::lock_guard lock(g_stats.mutex);
@@ -659,18 +767,28 @@ void StatsGameFrame() {
     g_stats.start = g_stats.last_report = g_stats.half_start = g_stats.last_frame = now;
     return;
   }
+  if (REXCVAR_GET(mgr_startup_bench)) {
+    static int bench_frames = 0;
+    if (++bench_frames == 180)
+      RunStartupBench();
+  }
   ++g_stats.total.game_frames;
   ++g_stats.halves[g_stats.half].game_frames;
   // Each frame's time goes to the half it ran in, so a half still running at a report counts what it has so far.
-  g_stats.halves[g_stats.half].seconds += std::chrono::duration<double>(now - g_stats.last_frame).count();
+  const double frame_ms = std::chrono::duration<double, std::milli>(now - g_stats.last_frame).count();
+  g_stats.halves[g_stats.half].seconds += frame_ms / 1000.0;
   g_stats.last_frame = now;
+  g_stats.max_frame_ms = std::max(g_stats.max_frame_ms, frame_ms);
+  if (frame_ms > 20.0) ++g_stats.over_20ms;
+  if (frame_ms > 33.0) ++g_stats.over_33ms;
+  if (frame_ms > 50.0) ++g_stats.over_50ms;
   const int target = REXCVAR_GET(banjo_renut_ab_target);
   if (target && std::chrono::duration<double>(now - g_stats.half_start).count() >= double(REXCVAR_GET(banjo_renut_ab_s))) {
     g_stats.half ^= 1;
     g_stats.half_start = now;
   }
   const double since = std::chrono::duration<double>(now - g_stats.last_report).count();
-  if (since < 10.0)
+  if (since < double(REXCVAR_GET(banjo_renut_stats_s)))
     return;
   const Stats::Half &t = g_stats.total;
   const uint64_t reused = g_shared_reused.exchange(0, std::memory_order_relaxed);
@@ -691,13 +809,15 @@ void StatsGameFrame() {
   const uint64_t bool_built = g_bool_built.exchange(0, std::memory_order_relaxed);
   const uint64_t tess_corners = g_tess_corners.exchange(0, std::memory_order_relaxed);
   const uint64_t tess_vertices = g_tess_vertices.exchange(0, std::memory_order_relaxed);
-  REXLOG_INFO("[renut] {:.1f} s: {} game frames ({:.2f} fps), render thread busy {:.2f} ms a frame ({} frames), "
+  REXLOG_INFO("[renut] {:.1f} s: {} game frames ({:.2f} fps), max frame {:.1f} ms ({} over 20 ms, {} over 33 ms, {} "
+              "over 50 ms), render thread busy {:.2f} ms a frame ({} frames), "
               "GPU {:.2f} ms a frame ({} frames); {} draws, SharedConstants reused by {} (banjo_renut_shared_dedupe); "
               "cached streams: {} checks of {:.1f} MB ({} of them, {:.1f} MB, of a copy already checked in the frame; {} "
               "answered by the interval memo, {:.1f} MB not read again; {} kicks, {} fence queries), {} stale caught (banjo_renut_exact_streams), {} found stale late; {} textures released under the reserve (banjo_renut_memory_policy); specialised bools: {} "
               "draws, {} of them on the generic pipeline while theirs was built, {} pipelines built "
               "(banjo_gpu_bool_spec); tessellation: {} grid vertices for {} corners (banjo_gpu_tess_grid)",
-              since, t.game_frames, double(t.game_frames) / since,
+              since, t.game_frames, double(t.game_frames) / since, g_stats.max_frame_ms, g_stats.over_20ms,
+              g_stats.over_33ms, g_stats.over_50ms,
               t.render_frames ? t.render_ms / double(t.render_frames) : 0.0, t.render_frames,
               t.gpu_frames ? t.gpu_ms / double(t.gpu_frames) : 0.0, t.gpu_frames, reused + uploaded, reused,
               exact_checks, double(exact_bytes) / double(1u << 20), exact_repeat,
@@ -848,6 +968,8 @@ void StatsGameFrame() {
   // in its own 10 s report; with Renut's renderer nobody did (package 27).
   banjo::CodegenChecksReport(static_cast<int>(since + 0.5));
   g_stats.total = {};
+  g_stats.max_frame_ms = 0.0;
+  g_stats.over_20ms = g_stats.over_33ms = g_stats.over_50ms = 0;
   g_stats.last_report = now;
 }
 
@@ -914,6 +1036,29 @@ bool LightBranchOn() { return REXCVAR_GET(banjo_deko3d_light_branch); }
 bool SkinOnceOn() { return REXCVAR_GET(banjo_deko3d_skin_once); }
 bool EagerKicksOn() {
   return REXCVAR_GET(banjo_deko3d_eager_kicks) && g_ab_off.load(std::memory_order_relaxed) != 18;
+}
+uint32_t EagerKickDraws() {
+  int32_t v = REXCVAR_GET(banjo_deko3d_eager_kick_draws);
+  if (v < 32) v = 32;
+  if (v > 4096) v = 4096;
+  return uint32_t(v);
+}
+uint32_t EagerKickLists() {
+  int32_t v = REXCVAR_GET(banjo_deko3d_eager_kick_lists);
+  if (v < 1) v = 1;
+  if (v > 6) v = 6;
+  return uint32_t(v);
+}
+uint32_t AutoKickDraws() {
+  // banjo-nx (2026-12-27): in-run A/B target 19 turns the automatic list splits off and on.
+  if (g_ab_off.load(std::memory_order_relaxed) == 19)
+    return 0;
+  int32_t v = REXCVAR_GET(banjo_deko3d_auto_kick_draws);
+  if (v <= 0)
+    return 0;
+  if (v < 64) v = 64;
+  if (v > 4096) v = 4096;
+  return uint32_t(v);
 }
 void CountExpAdjust(int adjust) {
   g_exp_adjust[0].fetch_add(1, std::memory_order_relaxed);
@@ -1513,6 +1658,7 @@ void LatchTuning() {
   g_latched.depth_words_view = EnhancementActive(EnhancementGroup::kNonCpu, REXCVAR_GET(banjo_gpu_depth_words_view));
   g_latched.tess_spec = REXCVAR_GET(banjo_deko3d_tess_spec);
   g_latched.alpha_spec = REXCVAR_GET(banjo_deko3d_alpha_spec);
+  g_latched.alpha_off_spec = REXCVAR_GET(banjo_deko3d_alpha_off_spec);
   g_latched.draw_resolves = REXCVAR_GET(banjo_deko3d_draw_resolves);
   g_latched.resolve_skip = REXCVAR_GET(banjo_renut_resolve_skip);
   g_latched.depth_words_lazy = REXCVAR_GET(banjo_renut_depth_words_lazy);
@@ -1531,6 +1677,7 @@ void LatchTuning() {
   g_latched.alpha_to_mask_test = REXCVAR_GET(banjo_renut_alpha_to_mask_test);
   g_latched.blend_skip = ::renut::gpu::UsesVulkanBindings() && REXCVAR_GET(banjo_renut_blend_skip) && EnhancementActive(EnhancementGroup::kNonCpu, REXCVAR_GET(banjo_gpu_blend_skip));
   g_latched.exact_streams = REXCVAR_GET(banjo_renut_exact_streams);
+  g_latched.exact_sample = REXCVAR_GET(banjo_renut_exact_sample);
   g_latched.keep_gpu_written = REXCVAR_GET(banjo_renut_keep_gpu_written);
   g_latched.poison_slots = REXCVAR_GET(banjo_renut_diag_poison_slots);
   g_latched.shared_dedupe = EnhancementActive(EnhancementGroup::kCpu, REXCVAR_GET(banjo_renut_shared_dedupe));

@@ -43,6 +43,7 @@
 #include "renut_engine/gpu/render/shader_library.h"  // banjo-nx: ShaderBoolSpecMask
 #include "renut_engine/gpu/render/surfaces.h"
 #include "renut_engine/gpu/render/textures.h"
+#include "renut_engine/gpu/banjo_renut_checks.h"
 #include "renut_engine/gpu/render/vertex_format.h"
 #include "renut_engine/gpu/backend/video_internal.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
@@ -773,6 +774,7 @@ private:
 
 struct CachedStream {
   uint64_t hash = 0;  // guest bytes at the last conversion, or of the copy
+  uint64_t sample_hash = 0;  // banjo-nx: hash of the sampled blocks (banjo_renut_exact_sample)
   u32 stable = 0;     // flushes in a row that converted the same bytes
   u32 drops = 0;      // copies dropped because the guest bytes changed
   bool dynamic = false;
@@ -939,6 +941,46 @@ uint64_t ExactHash(const void *data, size_t size) {
   return e.hash;
 }
 
+// banjo-nx (2026-12-27, banjo_renut_exact_sample): the sampled sibling of ExactHash. The render thread hashes five
+// 64-byte blocks of each cached stream (start, quarters, end; 320 bytes) every interval and the background verifier
+// still hashes the whole stream every kCacheVerifyFrames frames, so a rewrite that misses the samples is found there
+// within the same few frames as with banjo_renut_exact_streams off. The same interval memo applies to the samples.
+constexpr u32 kExactSampleBlock = 64;
+constexpr u32 kExactSampleBlocks = 5;
+struct SampleMemo {
+  const void *data = nullptr;
+  size_t size = 0;
+  uint64_t serial = UINT64_MAX;
+  uint64_t hash = 0;
+};
+SampleMemo g_sample_memos[4096];
+size_t ExactSampleBytes(size_t size) {
+  return size <= 1024 ? size : size_t(kExactSampleBlock) * kExactSampleBlocks;
+}
+uint64_t SampleHash64(const void *data, size_t size) {
+  if (size <= 1024)
+    return banjo::renut_gpu::ContentHash64(data, size);
+  const uint8_t *p = static_cast<const uint8_t *>(data);
+  const size_t last = size - kExactSampleBlock;
+  uint64_t h = uint64_t(size) * 0x9E3779B97F4A7C15ull;
+  for (u32 i = 0; i < kExactSampleBlocks; ++i) {
+    const size_t at = i + 1 == kExactSampleBlocks ? last : (last * i) / (kExactSampleBlocks - 1);
+    h = banjo::renut_gpu::ContentHash64(p + at, kExactSampleBlock, h);
+  }
+  return h;
+}
+uint64_t ExactSampleHash(const void *data, size_t size) {
+  const uintptr_t k = (reinterpret_cast<uintptr_t>(data) >> 4) ^ (uintptr_t(size) * 0x9E3779B1u);
+  SampleMemo &e = g_sample_memos[(k ^ (k >> 12)) & 4095];
+  const size_t bytes = ExactSampleBytes(size);
+  if (e.serial == g_flush_serial && e.data == data && e.size == size) {
+    banjo::renut_gpu::CountExactMemoHit(bytes);
+    return e.hash;
+  }
+  e = {data, size, g_flush_serial, SampleHash64(data, size)};
+  return e.hash;
+}
+
 uint64_t HashGuestStream(const StreamKey &key) {
   // banjo-nx: banjo_renut_pmull_hash (the PMULL CRC-64 on ARM).
   return banjo::renut_gpu::ContentHash64(key.guest, size_t(key.count) * key.stride);
@@ -1043,6 +1085,7 @@ void TrackConvertedStream(const PendingStreamFill &f) {
   const uint64_t hash = HashGuestStream(f.key);
   c.stable = hash == c.hash ? c.stable + 1 : 0;
   c.hash = hash;
+  c.sample_hash = SampleHash64(f.key.guest, size_t(f.key.count) * f.key.stride);
   const u32 bytes = f.count * f.stream.host_stride;
   if (c.stable + 1 < kStableFlushes ||
       g_stream_cache_bytes + bytes > banjo::renut_gpu::StreamCacheMaxBytes(kStreamCacheMaxBytes))  // banjo-nx
@@ -2259,6 +2302,7 @@ struct IndexKeyHash {
 };
 struct CachedIndices {
   uint64_t hash = 0;
+  uint64_t sample_hash = 0;  // banjo-nx: hash of the sampled blocks (banjo_renut_exact_sample)
   u32 stable = 0;  // frames in a row the range hashed the same
   u32 drops = 0;   // copies dropped because the guest range changed
   bool dynamic = false;
@@ -2303,9 +2347,12 @@ bool CachedIndexDraw(const IndexKey &key, const DrawCall &call, Geometry &g) {
         CardsProve(key.src, size_t(key.count) * (key.is32 ? 4 : 2), c.proven_flush, c.hash)) {
       c.proven_flush = g_flush_serial;  // banjo-nx: banjo_renut_store_cards
     } else if (c.proven_flush != g_flush_serial) {
-      const bool same = ExactHash(key.src, size_t(key.count) * (key.is32 ? 4 : 2)) == c.hash;
+      const bool sampled = banjo::renut_gpu::ExactSampleOn();
+      const uint64_t bytes = uint64_t(key.count) * (key.is32 ? 4 : 2);
+      const bool same = (sampled ? ExactSampleHash(key.src, bytes) : ExactHash(key.src, bytes)) ==
+                        (sampled ? c.sample_hash : c.hash);
       g_card_diag[7] += same && c.proven_flush != UINT64_MAX && banjo::renut_gpu::StoreCardsVerifyOn();
-      banjo::renut_gpu::CountExactCheck(uint64_t(key.count) * (key.is32 ? 4 : 2), !same,
+      banjo::renut_gpu::CountExactCheck(sampled ? ExactSampleBytes(bytes) : bytes, !same,
                                         c.exact_frame == g_stream_cache_frame);
       c.exact_frame = g_stream_cache_frame;
       if (!same) {
@@ -2316,6 +2363,11 @@ bool CachedIndexDraw(const IndexKey &key, const DrawCall &call, Geometry &g) {
         return false;
       }
       c.proven_flush = g_flush_serial;
+    }
+    // banjo-nx (2026-12-27): the sampled checks keep the full off-thread verification, once per kCacheVerifyFrames.
+    if (banjo::renut_gpu::ExactSampleOn() && c.copy && CacheCheckDue(c.checked_frame)) {
+      c.checked_frame = g_stream_cache_frame;
+      g_index_verifier.Submit(key, c.hash);
     }
   } else if (CacheCheckDue(c.checked_frame)) {
     c.checked_frame = g_stream_cache_frame;
@@ -2342,6 +2394,7 @@ void TrackIndices(const IndexKey &key, u32 lo, u32 max_index) {
   const uint64_t hash = HashIndices(key);
   c.stable = hash == c.hash ? c.stable + 1 : 0;
   c.hash = hash;
+  c.sample_hash = SampleHash64(key.src, size_t(key.count) * (key.is32 ? 4 : 2));
   const bool wide = max_index > 0xFFFE;
   const u32 bytes = u32(g_indices.size()) * (wide ? 4 : 2);
   if (c.stable + 1 < kStableFlushes ||
@@ -2765,9 +2818,12 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
             CardsProve(key.guest, size_t(key.count) * key.stride, cached->proven_flush, cached->hash)) {
           cached->proven_flush = g_flush_serial;  // banjo-nx: banjo_renut_store_cards
         } else if (cached->proven_flush != g_flush_serial) {
-          const bool same = ExactHash(key.guest, size_t(key.count) * key.stride) == cached->hash;
+          const bool sampled = banjo::renut_gpu::ExactSampleOn();
+          const uint64_t bytes = uint64_t(key.count) * key.stride;
+          const bool same = (sampled ? ExactSampleHash(key.guest, bytes) : ExactHash(key.guest, bytes)) ==
+                            (sampled ? cached->sample_hash : cached->hash);
           g_card_diag[7] += same && cached->proven_flush != UINT64_MAX && banjo::renut_gpu::StoreCardsVerifyOn();
-          banjo::renut_gpu::CountExactCheck(uint64_t(key.count) * key.stride, !same,
+          banjo::renut_gpu::CountExactCheck(sampled ? ExactSampleBytes(bytes) : bytes, !same,
                                             cached->exact_frame == g_stream_cache_frame);
           cached->exact_frame = g_stream_cache_frame;
           if (same) {
@@ -2778,6 +2834,11 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
             cached->checked_frame = UINT64_MAX;
             cached->dynamic = ++cached->drops >= kMaxCacheDrops;
           }
+        }
+        // banjo-nx (2026-12-27): the sampled checks keep the full off-thread verification, once per kCacheVerifyFrames.
+        if (banjo::renut_gpu::ExactSampleOn() && cached->copy && CacheCheckDue(cached->checked_frame)) {
+          cached->checked_frame = g_stream_cache_frame;
+          g_stream_verifier.Submit(key, cached->hash);
         }
       } else if (cached->copy && CacheCheckDue(cached->checked_frame)) {
         cached->checked_frame = g_stream_cache_frame;
@@ -3144,22 +3205,24 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   key.stencil_ref_mask = t.depth ? u32(dev.m_ValuesPacket.StencilRefMask) & 0xFFFFFF : 0;
   key.stencil_ref_mask_bf = t.depth ? u32(dev.m_ValuesPacket.StencilRefMaskBF) & 0xFFFFFF : 0;
   key.mode_control = u32(cp.ModeControl) & 0x7;
-  const u32 raster_override = REXCVAR_GET(mgr_renut_diag_raster_override);
-  if (raster_override & 1) key.depth_control &= ~6u;
-  if (raster_override & 2) key.mode_control &= ~3u;
-  if (raster_override & 4) key.depth_control &= ~1u;
-  if ((raster_override & 32) && key.color_mask) key.depth_control |= 0x70u;
-  if ((raster_override & 64) && !key.color_mask) key.depth_control |= 0x70u;
-  if ((raster_override & 65536) && key.color_mask && (key.depth_control & 4)) key.depth_control |= 0x70u;
-  if ((raster_override & 131072) && key.color_mask && !(key.depth_control & 4)) key.depth_control &= ~2u;
-  if ((raster_override & 262144) && key.color_mask && (key.depth_control & 0xFFF) == 0x767) key.depth_control |= 0x70u;
-  if ((raster_override & 524288) && key.color_mask && (key.depth_control & 0xFFF) == 0x766) key.depth_control |= 0x70u;
-  if ((raster_override & 128) && key.color_mask && ((key.depth_control >> 4) & 7) == 6)
-    key.depth_control = (key.depth_control & ~0x70u) | 0x30u;
-  if ((raster_override & 2048) && key.color_mask && ((key.depth_control >> 4) & 7) == 6)
-    key.depth_control = (key.depth_control & ~0x70u) | 0x30u;
-  if ((raster_override & 256) && key.color_mask && ((key.depth_control >> 4) & 7) == 6)
-    key.depth_control = (key.depth_control & ~0x70u) | 0x50u;
+  static const u32 raster_override = u32(REXCVAR_GET(mgr_renut_diag_raster_override));
+  if (raster_override) [[unlikely]] {
+    if (raster_override & 1) key.depth_control &= ~6u;
+    if (raster_override & 2) key.mode_control &= ~3u;
+    if (raster_override & 4) key.depth_control &= ~1u;
+    if ((raster_override & 32) && key.color_mask) key.depth_control |= 0x70u;
+    if ((raster_override & 64) && !key.color_mask) key.depth_control |= 0x70u;
+    if ((raster_override & 65536) && key.color_mask && (key.depth_control & 4)) key.depth_control |= 0x70u;
+    if ((raster_override & 131072) && key.color_mask && !(key.depth_control & 4)) key.depth_control &= ~2u;
+    if ((raster_override & 262144) && key.color_mask && (key.depth_control & 0xFFF) == 0x767) key.depth_control |= 0x70u;
+    if ((raster_override & 524288) && key.color_mask && (key.depth_control & 0xFFF) == 0x766) key.depth_control |= 0x70u;
+    if ((raster_override & 128) && key.color_mask && ((key.depth_control >> 4) & 7) == 6)
+      key.depth_control = (key.depth_control & ~0x70u) | 0x30u;
+    if ((raster_override & 2048) && key.color_mask && ((key.depth_control >> 4) & 7) == 6)
+      key.depth_control = (key.depth_control & ~0x70u) | 0x30u;
+    if ((raster_override & 256) && key.color_mask && ((key.depth_control >> 4) & 7) == 6)
+      key.depth_control = (key.depth_control & ~0x70u) | 0x50u;
+  }
   key.alpha_to_coverage = (u32(cp.ColorControl) >> 4) & 1;
   if (primitive == kRectangleList) {
     if (State().rectangle_list_gs)
@@ -3218,8 +3281,12 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   }
   // banjo-nx (banjo_deko3d_alpha_spec, 2026-10-18): the alpha test's function as the pixel shader's constant 903 (+1):
   // without the test (7) no compare and no discard, and the GPU tests depth before the pixel shader.
-  if (ps && banjo::renut_gpu::AlphaSpecOn())
-    key.alpha_func = alpha_test_func + 1;
+  if (ps) {
+    if (banjo::renut_gpu::AlphaSpecOn())
+      key.alpha_func = alpha_test_func + 1;
+    else if (banjo::renut_gpu::AlphaOffSpecOn() && alpha_test_func == 7)
+      key.alpha_func = 8;  // test disabled (Always): the compare and discard compile away
+  }
   // banjo-nx (2026-10-20, in-run A/B targets 15 / 16): in the off half of banjo_deko3d_light_branch's or
   // banjo_deko3d_gpr32's A/B the pipelines are built without its constant (911 / 910): keys of their own (reserved
   // bits 0 / 1), so both halves' pipelines stay built. 0 otherwise (the keys as before).
@@ -4034,9 +4101,11 @@ void FinishRecordingLocked(VideoState &) {
 
 } // namespace detail
 
-void FlushVertexFillsLocked() {
-  ++g_flush_serial;  // banjo-nx: banjo_renut_exact_streams' intervals
-  banjo::renut_gpu::CountKick();
+void FlushVertexFillsLocked(bool new_interval) {
+  if (new_interval) {
+    ++g_flush_serial;  // banjo-nx: banjo_renut_exact_streams' intervals
+    banjo::renut_gpu::CountKick();
+  }
   for (const PendingStreamFill &f : g_stream_fills) {
     ConvertVertices(f.stream, f.guest, f.stride, f.count, f.endian, f.host);
     if (f.cacheable)
@@ -4578,7 +4647,19 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }();
     g_dump_fetch = want && vs->hash == want;
   }
-  UploadAllocation fetch_alloc = UploadVertexFetchData(device, call, fetch_mask, sc);
+#if defined(PLUME_DEKO3D)
+  static const bool fetch_data_unread = REXCVAR_GET(sa2_renut_fetch_data_unread);
+  const bool skip_fetch_alloc = IsDeko3D() && fetch_mask == 0 && fetch_data_unread;
+#else
+  constexpr bool skip_fetch_alloc = false;
+#endif
+  UploadAllocation fetch_alloc;
+  if (skip_fetch_alloc) {
+    sc.vertex_fetch_data = 0;
+    sc.vertex_fetch_bytes = 0;
+  } else {
+    fetch_alloc = UploadVertexFetchData(device, call, fetch_mask, sc);
+  }
   if (g_dump_fetch) {
     static uint32_t logged = 0;
     if (logged++ < 24)
@@ -4595,8 +4676,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // the vertex shader's memory fetches and its bound fetches) never reads the fetch data's address or size: they stay
   // 0 instead of this draw's new allocation, so the shared constants' line with them does not change at every draw,
   // and no binding is made.
-  static const bool fetch_data_unread = REXCVAR_GET(sa2_renut_fetch_data_unread);
-  if (IsDeko3D() && fetch_mask == 0 && fetch_data_unread) {
+  if (skip_fetch_alloc) {
     sc.vertex_fetch_data = 0;
     sc.vertex_fetch_bytes = 0;
   } else if (IsDeko3D() && sc.vertex_fetch_data) {
@@ -4693,7 +4773,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }
     banjo::renut_gpu::CountSharedConstants(false);
   }
-  if (!fetch_alloc || (!pushed && (!vs_alloc || !ps_alloc || !sc_alloc)) || !memexport)
+  if ((!skip_fetch_alloc && !fetch_alloc) || (!pushed && (!vs_alloc || !ps_alloc || !sc_alloc)) || !memexport)
     return false;
 
   // sa2-nx (2026-10-20, sa2_renut_chain_reuse): a chain draw takes the previous draw's key when nothing MakeKey reads
@@ -4811,41 +4891,46 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   if (reuse_on)
     preuse = {hint.seq, PipelineLookupsLocked(), prebuild_epoch, pipeline};
+  static const u32 draw_raster_override = u32(REXCVAR_GET(mgr_renut_diag_raster_override));
 #if defined(MGR_RENUT_RENDERER)
-  if ((REXCVAR_GET(mgr_renut_diag_raster_override) & 4096) && targets.depth)
+  if ((draw_raster_override & 4096) && targets.depth) [[unlikely]]
     MgrDepthProbe(vs->hash, key.depth_control, targets.depth, targets.color_count ? targets.colors[0] : nullptr);
 #endif
   if (!pipeline || !BindTargets(targets))
     return false;
-  if ((REXCVAR_GET(mgr_renut_diag_raster_override) & 8192) && !key.color_mask && vs->hash == 0x5E06916125D5D16Eull)
-    return true;
-  if ((REXCVAR_GET(mgr_renut_diag_raster_override) & 1048576) && (call.count == 2648 || call.count == 1135))
-    return true;
-  if ((REXCVAR_GET(mgr_renut_diag_raster_override) & 8) && !key.color_mask &&
-      (key.depth_control & 6) == 6)
-    return true;
   plume::RenderCommandList *cmd = s.command_list;
-  if ((REXCVAR_GET(mgr_renut_diag_raster_override) & 16) && targets.depth && key.color_mask &&
-      call.indexed && call.count > 100 && (key.depth_control & 2)) {
-    static uint64_t cleared = UINT64_MAX;
-    if (cleared != TextureFrameLocked()) {
-      cleared = TextureFrameLocked();
-      cmd->clearDepthStencil(true, false, (REXCVAR_GET(mgr_renut_diag_raster_override) & 2048) ? 1.0f : 0.0f, 0);
-      RGPU_INFO("[mgr-depth] reset depth before colour frame {}", cleared);
+  if (draw_raster_override) [[unlikely]] {
+    if ((draw_raster_override & 8192) && !key.color_mask && vs->hash == 0x5E06916125D5D16Eull)
+      return true;
+    if ((draw_raster_override & 1048576) && (call.count == 2648 || call.count == 1135))
+      return true;
+    if ((draw_raster_override & 8) && !key.color_mask &&
+        (key.depth_control & 6) == 6)
+      return true;
+    if ((draw_raster_override & 16) && targets.depth && key.color_mask &&
+        call.indexed && call.count > 100 && (key.depth_control & 2)) {
+      static uint64_t cleared = UINT64_MAX;
+      if (cleared != TextureFrameLocked()) {
+        cleared = TextureFrameLocked();
+        cmd->clearDepthStencil(true, false, (draw_raster_override & 2048) ? 1.0f : 0.0f, 0);
+        RGPU_INFO("[mgr-depth] reset depth before colour frame {}", cleared);
+      }
     }
+    if ((draw_raster_override & 1024) && key.color_mask && (key.depth_control & 2)) {
+      plume::RenderViewport fixed = viewport.viewport;
+      fixed.minDepth = fixed.maxDepth = 0.5f;
+      SetViewport(cmd, fixed, viewport.scissor, targets.color_count);
+    } else if ((draw_raster_override & 2048) && key.color_mask && (key.depth_control & 2)) {
+      plume::RenderViewport fixed = viewport.viewport;
+      fixed.minDepth = 0.0f;
+      fixed.maxDepth = 1.0f;
+      SetViewport(cmd, fixed, viewport.scissor, targets.color_count);
+    } else {
+      SetViewport(cmd, viewport.viewport, viewport.scissor, targets.color_count);
+    }
+  } else {
+    SetViewport(cmd, viewport.viewport, viewport.scissor, targets.color_count);
   }
-  if ((REXCVAR_GET(mgr_renut_diag_raster_override) & 1024) && key.color_mask && (key.depth_control & 2)) {
-    plume::RenderViewport fixed = viewport.viewport;
-    fixed.minDepth = fixed.maxDepth = 0.5f;
-    SetViewport(cmd, fixed, viewport.scissor, targets.color_count);
-  } else
-  if ((REXCVAR_GET(mgr_renut_diag_raster_override) & 2048) && key.color_mask && (key.depth_control & 2)) {
-    plume::RenderViewport fixed = viewport.viewport;
-    fixed.minDepth = 0.0f;
-    fixed.maxDepth = 1.0f;
-    SetViewport(cmd, fixed, viewport.scissor, targets.color_count);
-  } else
-  SetViewport(cmd, viewport.viewport, viewport.scissor, targets.color_count);
 
   if (!g_bound.layout) {
     cmd->setGraphicsPipelineLayout(s.draw_layout.get());
@@ -5002,6 +5087,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     FinishMemExportLocked(s, exports, export_count, export_offsets);
     g_bound.framebuffer = nullptr;  // the copies end any render pass
   }
+  // banjo-nx (2026-12-27, banjo_deko3d_auto_kick_draws): hand the GPU this list now while the frame goes on.
+  banjo::renut_gpu::checks::AutoKickFlush();
   return true;
 }
 
@@ -5242,7 +5329,8 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
   gpu_profile::Mark(s, kProfileLabel);
   TransitionSurfaceLocked(surface, plume::RenderTextureLayout::SHADER_READ);
   TransitionTextureLocked(dest, plume::RenderTextureLayout::COLOR_WRITE);
-  TransitionTextureLocked(dest->words.get(), plume::RenderTextureLayout::COLOR_WRITE);
+  if (words)
+    TransitionTextureLocked(dest->words.get(), plume::RenderTextureLayout::COLOR_WRITE);
   cmd->setFramebuffer(dest->depth_framebuffer.get());
   // Pixel coordinates are destination texels.
   cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(dest->alloc_width),

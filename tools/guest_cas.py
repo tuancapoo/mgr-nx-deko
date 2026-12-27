@@ -35,7 +35,7 @@ MACROS = MARKER + '''
 #if defined(REX_GUEST_CAS_LEGACY)
 #define REX_GUEST_CAS(p, e, d) __sync_bool_compare_and_swap((p), (e), (d))
 #else
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(REX_ATOMIC_NO_LEGACY_CHECK)
 extern "C" unsigned char g_rex_atomic_legacy_barrier;
 #endif
 template <typename T, typename E, typename D>
@@ -43,7 +43,7 @@ template <typename T, typename E, typename D>
   T expected = static_cast<T>(e);
   const bool swapped = __atomic_compare_exchange_n(p, &expected, static_cast<T>(d), false, __ATOMIC_SEQ_CST,
                                                    __ATOMIC_SEQ_CST);
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(REX_ATOMIC_NO_LEGACY_CHECK)
   if (g_rex_atomic_legacy_barrier) [[unlikely]] __asm__ __volatile__("dmb ish" ::: "memory");
 #endif
   return swapped;

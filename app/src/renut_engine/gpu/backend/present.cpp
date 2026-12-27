@@ -136,6 +136,7 @@ struct GammaRamp {
   std::atomic<uint64_t> version{0};
   // Render thread, under State().mutex.
   uint64_t uploaded = 0;  // the version the texels below hold
+  uint32_t startup_uploads = 0;
   float texels[256 * 4] = {};
   std::unique_ptr<plume::RenderTexture> texture;
   std::unique_ptr<plume::RenderTextureView> view;
@@ -168,12 +169,16 @@ void UpdateGammaRampLocked(VideoState &s) {
     }
     Video::SetTextureSlotLocked(g.slot, g.texture.get(), g.view.get());
   }
+  const bool changed = version != g.uploaded;
+  // Avoid per-frame DkBarrier_Full copy-engine stalls once the ramp is resident; still re-upload for the first 8
+  // presents so a dropped startup command list cannot leave the ramp texture empty.
+  if (!changed && g.startup_uploads >= 8)
+    return;
   if (!Video::EnsureCommandListLocked())
     return;
   UploadAllocation staging = s.uploads[s.frame].Allocate(256 * 16, 512);
   if (!staging)
     return;
-  const bool changed = version != g.uploaded;
   if (changed) {
     uint8_t words[1536];
     {
@@ -205,6 +210,10 @@ void UpdateGammaRampLocked(VideoState &s) {
               "[128] {:.0f}, [255] {:.0f} of 1023 (red)",
               texels[0] * 1023.0f, texels[64 * 4] * 1023.0f, texels[128 * 4] * 1023.0f, texels[255 * 4] * 1023.0f);
   g.uploaded = version;
+  if (changed)
+    g.startup_uploads = 1;
+  else if (g.startup_uploads < 8)
+    ++g.startup_uploads;
 }
 
 void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uint32_t out_h) {

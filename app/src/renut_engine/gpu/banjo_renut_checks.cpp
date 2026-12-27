@@ -16,4 +16,14 @@ void QueueKickFlush() {
   });
 }
 
+void AutoKickFlush() {
+  if (!::renut::gpu::Video::AutoKickDueLocked())
+    return;
+  // Same stream-check interval as the guest's kick: the guest has not handed off anything new; only the GPU
+  // submission boundary is new.
+  ::renut::gpu::FlushVertexFillsLocked(false);
+  ::renut::gpu::FlushTextureFillsLocked();
+  ::renut::gpu::Video::KickLocked(true);
+}
+
 }  // namespace banjo::renut_gpu::checks

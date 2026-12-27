@@ -226,6 +226,115 @@ inline simde__m128i simde_mm_cmpgt_epu16(simde__m128i a, simde__m128i b) {
 #endif
 }
 
+// Unsigned 32-bit compare greater than
+inline simde__m128i simde_mm_cmpgt_epu32(simde__m128i a, simde__m128i b) {
+#if defined(REX_VMX_HELPERS_NEON)
+  return simde__m128i_from_neon_u32(vcgtq_u32(simde__m128i_to_neon_u32(a), simde__m128i_to_neon_u32(b)));
+#else
+  simde__m128i c = simde_mm_set1_epi32(static_cast<int32_t>(0x80000000u));
+  return simde_mm_cmpgt_epi32(simde_mm_xor_si128(a, c), simde_mm_xor_si128(b, c));
+#endif
+}
+
+// Signed 32-bit saturating add (vaddsws)
+inline simde__m128i simde_mm_adds_epi32(simde__m128i a, simde__m128i b) {
+#if defined(REX_VMX_HELPERS_NEON)
+  return simde__m128i_from_neon_i32(vqaddq_s32(simde__m128i_to_neon_i32(a), simde__m128i_to_neon_i32(b)));
+#else
+  simde__m128i sum = simde_mm_add_epi32(a, b);
+  simde__m128i overflow = simde_mm_and_si128(simde_mm_xor_si128(a, sum), simde_mm_xor_si128(b, sum));
+  simde__m128i sat_val = simde_mm_xor_si128(simde_mm_srai_epi32(a, 31), simde_mm_set1_epi32(0x7FFFFFFF));
+  return simde_mm_castps_si128(simde_mm_blendv_ps(simde_mm_castsi128_ps(sum),
+                                                  simde_mm_castsi128_ps(sat_val),
+                                                  simde_mm_castsi128_ps(overflow)));
+#endif
+}
+
+// Signed 32-bit saturating subtract (vsubsws)
+inline simde__m128i simde_mm_subs_epi32(simde__m128i a, simde__m128i b) {
+#if defined(REX_VMX_HELPERS_NEON)
+  return simde__m128i_from_neon_i32(vqsubq_s32(simde__m128i_to_neon_i32(a), simde__m128i_to_neon_i32(b)));
+#else
+  simde__m128i diff = simde_mm_sub_epi32(a, b);
+  simde__m128i overflow = simde_mm_and_si128(simde_mm_xor_si128(a, b), simde_mm_xor_si128(a, diff));
+  simde__m128i sat_val = simde_mm_xor_si128(simde_mm_srai_epi32(a, 31), simde_mm_set1_epi32(0x7FFFFFFF));
+  return simde_mm_castps_si128(simde_mm_blendv_ps(simde_mm_castsi128_ps(diff),
+                                                  simde_mm_castsi128_ps(sat_val),
+                                                  simde_mm_castsi128_ps(overflow)));
+#endif
+}
+
+// Unsigned 32-bit saturating subtract (vsubuws)
+inline simde__m128i simde_mm_subs_epu32(simde__m128i a, simde__m128i b) {
+#if defined(REX_VMX_HELPERS_NEON)
+  return simde__m128i_from_neon_u32(vqsubq_u32(simde__m128i_to_neon_u32(a), simde__m128i_to_neon_u32(b)));
+#else
+  return simde_mm_sub_epi32(a, simde_mm_min_epu32(a, b));
+#endif
+}
+
+// Vector pack unsigned halfword modulo: lo=b, hi=a (vpkuhum)
+inline simde__m128i simde_mm_vpkuhum(simde__m128i lo, simde__m128i hi) {
+#if defined(REX_VMX_HELPERS_NEON)
+  return simde__m128i_from_neon_u8(vuzp1q_u8(simde__m128i_to_neon_u8(lo), simde__m128i_to_neon_u8(hi)));
+#else
+  simde__m128i mask = simde_mm_set1_epi16(0xFF);
+  return simde_mm_packus_epi16(simde_mm_and_si128(lo, mask), simde_mm_and_si128(hi, mask));
+#endif
+}
+
+// Vector pack unsigned halfword unsigned saturate: lo=b, hi=a (vpkuhus)
+inline simde__m128i simde_mm_vpkuhus(simde__m128i lo, simde__m128i hi) {
+#if defined(REX_VMX_HELPERS_NEON)
+  return simde__m128i_from_neon_u8(vcombine_u8(vqmovn_u16(simde__m128i_to_neon_u16(lo)),
+                                               vqmovn_u16(simde__m128i_to_neon_u16(hi))));
+#else
+  simde__m128i maxv = simde_mm_set1_epi16(0xFF);
+  return simde_mm_packus_epi16(simde_mm_min_epu16(lo, maxv), simde_mm_min_epu16(hi, maxv));
+#endif
+}
+
+// Vector pack unsigned word modulo: lo=b, hi=a (vpkuwum)
+inline simde__m128i simde_mm_vpkuwum(simde__m128i lo, simde__m128i hi) {
+#if defined(REX_VMX_HELPERS_NEON)
+  return simde__m128i_from_neon_u16(vuzp1q_u16(simde__m128i_to_neon_u16(lo), simde__m128i_to_neon_u16(hi)));
+#else
+  simde__m128i mask = simde_mm_set1_epi32(0xFFFF);
+  return simde_mm_packus_epi32(simde_mm_and_si128(lo, mask), simde_mm_and_si128(hi, mask));
+#endif
+}
+
+// Vector pack unsigned word unsigned saturate: lo=b, hi=a (vpkuwus)
+inline simde__m128i simde_mm_vpkuwus(simde__m128i lo, simde__m128i hi) {
+#if defined(REX_VMX_HELPERS_NEON)
+  return simde__m128i_from_neon_u16(vcombine_u16(vqmovn_u32(simde__m128i_to_neon_u32(lo)),
+                                                 vqmovn_u32(simde__m128i_to_neon_u32(hi))));
+#else
+  simde__m128i maxv = simde_mm_set1_epi32(0xFFFF);
+  return simde_mm_packus_epi32(simde_mm_min_epu32(lo, maxv), simde_mm_min_epu32(hi, maxv));
+#endif
+}
+
+// Vector splat byte / halfword by compile-time lane (after BE->LE reversal)
+template <int Lane>
+inline simde__m128i simde_mm_vspltb_lane(simde__m128i a) {
+#if defined(REX_VMX_HELPERS_NEON)
+  return simde__m128i_from_neon_u8(vdupq_laneq_u8(simde__m128i_to_neon_u8(a), Lane));
+#else
+  return simde_mm_shuffle_epi8(a, simde_mm_set1_epi8(static_cast<char>(Lane)));
+#endif
+}
+
+template <int Lane>
+inline simde__m128i simde_mm_vsplth_lane(simde__m128i a) {
+#if defined(REX_VMX_HELPERS_NEON)
+  return simde__m128i_from_neon_u16(vdupq_laneq_u16(simde__m128i_to_neon_u16(a), Lane));
+#else
+  const uint16_t perm = static_cast<uint16_t>((Lane * 2) | ((Lane * 2 + 1) << 8));
+  return simde_mm_shuffle_epi8(a, simde_mm_set1_epi16(static_cast<short>(perm)));
+#endif
+}
+
 // Vector Convert To Signed Fixed-Point Word Saturate
 inline simde__m128i simde_mm_vctsxs(simde__m128 src1) {
 #if defined(REX_VMX_HELPERS_NEON)
@@ -305,33 +414,11 @@ inline simde__m128i simde_mm_vsl(simde__m128i a, simde__m128i b) {
   high_carry = simde_mm_slli_si128(high_carry, 8);
   return simde_mm_or_si128(low_shifted, high_carry);
 #elif defined(__aarch64__) || defined(_M_ARM64)
-  // ARM64 NEON implementation using vld1/vst1 for conversion
-  uint64_t vals[2];
-  uint64_t res[2] = {0, 0};
-
-  // Store simde__m128i to memory
-  simde_mm_store_si128((simde__m128i*)vals, a);
-
-  // Load as NEON vector
-  uint64x2_t va = vld1q_u64(vals);
-
-  // vshlq_u64 accepts variable shift per lane
-  int64x2_t shift_vector = vdupq_n_s64(shift);
-  uint64x2_t low_shifted = vshlq_u64(va, shift_vector);
-
-  // NEON vshl uses negative counts for right shifts.
-  int64x2_t rshift_vector = vdupq_n_s64(shift - 64);
-  uint64x2_t high_carry = vshlq_u64(va, rshift_vector);
-
-  // Combine results
-  uint64x2_t result_vec = vdupq_n_u64(0);
-  result_vec = vsetq_lane_u64(vgetq_lane_u64(low_shifted, 0), result_vec, 0);
-  result_vec =
-      vsetq_lane_u64(vgetq_lane_u64(low_shifted, 1) | vgetq_lane_u64(high_carry, 0), result_vec, 1);
-
-  // Store back to memory and reload as simde__m128i
-  vst1q_u64(res, result_vec);
-  return simde_mm_load_si128((simde__m128i*)res);
+  const uint64x2_t va = simde__m128i_to_neon_u64(a);
+  const uint64x2_t low_shifted = vshlq_u64(va, vdupq_n_s64(shift));
+  const uint64x2_t high_carry = vshlq_u64(va, vdupq_n_s64(shift - 64));
+  const uint64x2_t carry_hi = vextq_u64(vdupq_n_u64(0), high_carry, 1);
+  return simde__m128i_from_neon_u64(vorrq_u64(low_shifted, carry_hi));
 #else
 #error "Unsupported architecture for simde_mm_vsl (only x86_64 and ARM64 supported)"
 #endif
@@ -355,14 +442,11 @@ inline simde__m128i simde_mm_vslo(simde__m128i a, simde__m128i b) {
   memcpy(dst + shift_bytes, src, 16 - shift_bytes);
   return simde_mm_load_si128((simde__m128i*)dst);
 #elif defined(__aarch64__) || defined(_M_ARM64)
-  // ARM64 NEON implementation using memory for conversion
-  uint8_t src[16];
-  uint8_t dst[16] = {0};
-
-  simde_mm_store_si128((simde__m128i*)src, a);
-  memcpy(dst + shift_bytes, src, 16 - shift_bytes);
-
-  return simde_mm_load_si128((simde__m128i*)dst);
+  // For lane i < shift_bytes, (i - shift_bytes) wraps to >= 240 (>= 16) so vqtbl1q_u8 produces 0;
+  // for lane i >= shift_bytes, it selects src[i - shift_bytes]. Zero stack spills.
+  static constexpr uint8_t kRamp[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  const uint8x16_t idx = vsubq_u8(vld1q_u8(kRamp), vdupq_n_u8(static_cast<uint8_t>(shift_bytes)));
+  return simde__m128i_from_neon_u8(vqtbl1q_u8(simde__m128i_to_neon_u8(a), idx));
 #else
 #error "Unsupported architecture for simde_mm_vslo (only x86_64 and ARM64 supported)"
 #endif
@@ -386,14 +470,11 @@ inline simde__m128i simde_mm_vsro(simde__m128i a, simde__m128i b) {
   memcpy(dst, src + shift_bytes, 16 - shift_bytes);
   return simde_mm_load_si128((simde__m128i*)dst);
 #elif defined(__aarch64__) || defined(_M_ARM64)
-  // ARM64 NEON implementation using memory for conversion
-  uint8_t src[16];
-  uint8_t dst[16] = {0};
-
-  simde_mm_store_si128((simde__m128i*)src, a);
-  memcpy(dst, src + shift_bytes, 16 - shift_bytes);
-
-  return simde_mm_load_si128((simde__m128i*)dst);
+  // For lane i <= 15 - shift_bytes, (i + shift_bytes) selects src[i + shift_bytes];
+  // for lane i > 15 - shift_bytes, (i + shift_bytes) is in [16, 30] so vqtbl1q_u8 produces 0.
+  static constexpr uint8_t kRamp[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  const uint8x16_t idx = vaddq_u8(vld1q_u8(kRamp), vdupq_n_u8(static_cast<uint8_t>(shift_bytes)));
+  return simde__m128i_from_neon_u8(vqtbl1q_u8(simde__m128i_to_neon_u8(a), idx));
 #else
 #error "Unsupported architecture for simde_mm_vsro (only x86_64 and ARM64 supported)"
 #endif

@@ -223,11 +223,23 @@ inline uint64_t QueryGuestSystemTimeOffset() {
 
   auto guest_tick_count = UpdateGuestClock();
 
-  uint64_t numerator = 10000000;  // 100ns/10MHz resolution
-  uint64_t denominator = guest_tick_frequency_;
-  reduce_fraction(numerator, denominator);
+  // Cache the reduced rational for guest_tick_frequency_ (constant 50 MHz on Xbox 360)
+  // instead of running a Euclidean GCD loop on every clock query.
+  static std::atomic<uint64_t> cached_freq{0};
+  static std::atomic<uint64_t> cached_num{1};
+  static std::atomic<uint64_t> cached_den{5};
+  const uint64_t freq = guest_tick_frequency_;
+  if (freq != cached_freq.load(std::memory_order_acquire)) [[unlikely]] {
+    uint64_t num = 10000000;  // 100ns/10MHz resolution
+    uint64_t den = freq;
+    reduce_fraction(num, den);
+    cached_num.store(num, std::memory_order_relaxed);
+    cached_den.store(den, std::memory_order_relaxed);
+    cached_freq.store(freq, std::memory_order_release);
+  }
 
-  return guest_tick_count * numerator / denominator;
+  return guest_tick_count * cached_num.load(std::memory_order_relaxed) /
+         cached_den.load(std::memory_order_relaxed);
 }
 
 uint64_t Clock::QueryHostTickFrequency() {

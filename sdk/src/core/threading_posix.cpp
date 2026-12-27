@@ -713,8 +713,11 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
   inline bool signaled() const override { return count_ > 0; }
   inline void post_execution() override {
     count_--;
-    // Called by the waiter under mutex_ (it has left the count already): other waiters re-check the count.
-    WakeWaiters(cond_waiters_);
+    // Only wake another waiter if semaphore tokens still remain; waking when count_ == 0
+    // causes a thundering herd where every woken thread immediately re-sleeps.
+    if (count_ > 0) {
+      WakeWaiters(cond_waiters_);
+    }
   }
   uint32_t count_;
   const uint32_t maximum_count_;

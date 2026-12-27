@@ -115,12 +115,13 @@ X_STATUS XinputInputDriver::Setup() {
   }
 
   module_ = module;
-  XInputGetCapabilities_ = xigc;
-  XInputGetState_ = xigs;
-  XInputGetStateEx_ = xigsEx;
-  XInputGetKeystroke_ = xigk;
-  XInputSetState_ = xiss;
-  XInputEnable_ = xie;
+  // FARPROC is a function pointer; the members are void* (as GetProcAddress returns in the MSVC headers).
+  XInputGetCapabilities_ = reinterpret_cast<void*>(xigc);
+  XInputGetState_ = reinterpret_cast<void*>(xigs);
+  XInputGetStateEx_ = reinterpret_cast<void*>(xigsEx);
+  XInputGetKeystroke_ = reinterpret_cast<void*>(xigk);
+  XInputSetState_ = reinterpret_cast<void*>(xiss);
+  XInputEnable_ = reinterpret_cast<void*>(xie);
 
   return X_STATUS_SUCCESS;
 }

@@ -2,6 +2,9 @@
  * @file    gpu/render/format.cpp
  */
 #include "renut_engine/gpu/render/format.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "renut_engine/gpu/backend/backend.h"      // banjo-nx (2026-10-19): IsDeko3D
 #include "renut_engine/gpu/banjo_renut_tuning.h"  // banjo-nx (2026-10-19): Depth24On
@@ -359,29 +362,49 @@ void SwapEndian(u32 endian, const void *src, void *dst, size_t bytes) {
   const auto *s = static_cast<const uint8_t *>(src);
   auto *d = static_cast<uint8_t *>(dst);
   switch (endian & 3) {
-  case 1:  // 8in16
-    for (size_t i = 0; i + 1 < bytes; i += 2) {
+  case 1: {  // 8in16
+    size_t i = 0;
+#if defined(__aarch64__)
+    for (; i + 16 <= bytes; i += 16)
+      vst1q_u8(d + i, vrev16q_u8(vld1q_u8(s + i)));
+#endif
+    for (; i + 1 < bytes; i += 2) {
       const uint8_t a = s[i], b = s[i + 1];
       d[i] = b;
       d[i + 1] = a;
     }
     break;
-  case 2:  // 8in32
-    for (size_t i = 0; i + 3 < bytes; i += 4) {
+  }
+  case 2: {  // 8in32
+    size_t i = 0;
+#if defined(__aarch64__)
+    for (; i + 16 <= bytes; i += 16)
+      vst1q_u8(d + i, vrev32q_u8(vld1q_u8(s + i)));
+#endif
+    for (; i + 3 < bytes; i += 4) {
       uint32_t v;
       std::memcpy(&v, s + i, 4);
       v = __builtin_bswap32(v);
       std::memcpy(d + i, &v, 4);
     }
     break;
-  case 3:  // 16in32
-    for (size_t i = 0; i + 3 < bytes; i += 4) {
+  }
+  case 3: {  // 16in32
+    size_t i = 0;
+#if defined(__aarch64__)
+    for (; i + 16 <= bytes; i += 16) {
+      const uint16x8_t v = vreinterpretq_u16_u8(vld1q_u8(s + i));
+      vst1q_u8(d + i, vreinterpretq_u8_u16(vrev32q_u16(v)));
+    }
+#endif
+    for (; i + 3 < bytes; i += 4) {
       uint32_t v;
       std::memcpy(&v, s + i, 4);
       v = (v >> 16) | (v << 16);
       std::memcpy(d + i, &v, 4);
     }
     break;
+  }
   default:
     if (d != s)
       std::memmove(d, s, bytes);

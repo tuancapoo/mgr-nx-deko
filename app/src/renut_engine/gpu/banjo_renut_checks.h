@@ -11,4 +11,9 @@ namespace banjo::renut_gpu::checks {
 // fills are read there, before the fence or callback that lets the game rewrite them completes.
 void QueueKickFlush();
 
+// Render thread, state locked, after a draw: banjo_deko3d_auto_kick_draws. When the open list has held that many
+// draws, its vertex and texture fills are converted and the list ends and goes to the GPU now, without waiting for a
+// game kick. The stream-check interval stays the guest kick's. Nothing happens while the option is off.
+void AutoKickFlush();
+
 }  // namespace banjo::renut_gpu::checks

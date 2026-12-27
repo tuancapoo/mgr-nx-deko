@@ -220,7 +220,9 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t a
       // Or X_STATUS_ALERTED?
       return X_STATUS_USER_APC;
     case rex::thread::WaitResult::kTimeout:
-      rex::thread::MaybeYield();
+      if (timeout_ms.count() != 0) {
+        rex::thread::MaybeYield();
+      }
       return X_STATUS_TIMEOUT;
     default:
     case rex::thread::WaitResult::kAbandoned:
@@ -248,7 +250,9 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object, ui
       // Or X_STATUS_ALERTED?
       return X_STATUS_USER_APC;
     case rex::thread::WaitResult::kTimeout:
-      rex::thread::MaybeYield();
+      if (timeout_ms.count() != 0) {
+        rex::thread::MaybeYield();
+      }
       return X_STATUS_TIMEOUT;
     default:
     case rex::thread::WaitResult::kAbandoned:
@@ -392,7 +396,7 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* na
     // Already initialized.
     // TODO: assert if the type of the object != as_type
     uint32_t handle = header->wait_list_blink;
-    auto object = kernel_state->object_table()->LookupObject<XObject>(handle);
+    auto object = kernel_state->object_table()->LookupObjectAlreadyLocked(handle);
 
     // TODO(benvanik): assert nothing has been changed in the struct.
     return object;

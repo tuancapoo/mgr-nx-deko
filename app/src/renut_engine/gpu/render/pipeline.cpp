@@ -616,8 +616,11 @@ bool DecodeRecord(const char *data, size_t size, Job &job) {
     job.key.blend_skip = 0;
   if (!banjo::renut_gpu::OutputTrimOn())
     job.key.output_trim = 0;
-  if (!banjo::renut_gpu::AlphaSpecOn())
-    job.key.alpha_func = 0;
+  if (!banjo::renut_gpu::AlphaSpecOn()) {
+    // The alpha-off mode has only a recorded 8 (Always); any full-specialization function in a list is not this
+    // configuration's pipeline (it draws through the generic 903 = 0 shader).
+    job.key.alpha_func = (banjo::renut_gpu::AlphaOffSpecOn() && job.key.alpha_func == 8) ? 8 : 0;
+  }
   if (!banjo::renut_gpu::BoolSpecOn()) {
     std::memset(job.key.bool_mask, 0, sizeof(job.key.bool_mask));
     std::memset(job.key.bool_values, 0, sizeof(job.key.bool_values));
@@ -1055,8 +1058,13 @@ plume::RenderPipeline *GetPipelineLocked(const PipelineKey &key, const PipelineI
         if (m.kind)
           banjo::renut_gpu::CountBoolSpec(banjo::renut_gpu::BoolSpecEvent::kGeneric);
         plume::RenderPipeline *hit = m.pipeline;
+        const uint8_t hit_kind = m.kind;
         if (w)
           std::swap(ways[0], ways[1]);  // the most recent in way 0
+        if (hit_kind == 0) {
+          g_last_key = key;
+          g_last_pipeline = hit;
+        }
         return hit;
       }
     }

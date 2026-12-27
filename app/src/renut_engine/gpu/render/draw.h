@@ -63,7 +63,9 @@ struct DrawCall {
 // the device's KickOff, which calls this, as the GPU reads them only once the
 // ring is kicked; the game may write them after the draw call until then.
 // Also before the command list is submitted.
-void FlushVertexFillsLocked();
+// banjo-nx (2026-12-27, banjo_deko3d_auto_kick_draws): new_interval false keeps the cached-stream check interval
+// (g_flush_serial): an automatic list split is not a guest kick and the guest has not rewritten anything since.
+void FlushVertexFillsLocked(bool new_interval = true);
 
 // The float constants of a replayed draw: the groups of four registers its
 // command buffer had set by the draw (m_Pending bit 63 - group) are in the

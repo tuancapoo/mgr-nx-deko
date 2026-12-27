@@ -15,19 +15,44 @@ mgr_shared_input = true
 audio_mute = false
 audio_xma_profile = false
 mgr_wwise_native_dsp = true
+mgr_gpu_wait_sleep = true
+sa2_gpu_boost = true
+# Blade Mode can issue 500-2000 particle draws a frame. Eager kick lists every 100 draws restarted the cached-stream
+# content checks ~5-6 times a frame; larger lists with fewer per frame cut the re-hashing and ring-cleaner waits.
+banjo_deko3d_eager_kicks = true
+banjo_deko3d_eager_kick_draws = 400
+banjo_deko3d_eager_kick_lists = 3
+# 0 = off: the GPU is hidden in the CPU-bound cut scene, and each extra list costs a submit plus a ring-cleaner
+# hand-off. (In-run A/B target 19 can compare on/off; 0 is the normal setting.)
+banjo_deko3d_auto_kick_draws = 0
+# The background threads (pipeline prebuild, ring cleaner, content verifier, uam) on core 0: the main thread is mostly
+# waiting there, while core 2 also carries the game's D3D/worker/audio threads.
+banjo_background_compile_core = 0
+asset_pack_build = false
+sa2_io_warning_ms = 0
+sa2_io_summary_s = 0
 
 # CPU store cards require complete tracking of every guest write. This baseline
 # uses content checks while that instrumentation is not enabled for MGR.
 banjo_renut_store_cards = false
+# Sampled cached-stream check: hash 5x64 bytes per stream on the render thread (instead of the whole stream) and let
+# the background verifier hash the whole stream every 4 frames. A/B target 20. See the review for the risk.
+banjo_renut_exact_sample = true
 banjo_deko3d_alpha_spec = false
-# Every pixel shader in one variant (the shipped DKSH cache): no shader compiles while playing, in any stage.
+# Specialize only the disabled alpha test (constant 903 = 8): opaque depth-writing draws lose the
+# discard and keep hardware early-Z. Alpha-tested draws stay on the generic runtime function.
+banjo_deko3d_alpha_off_spec = true
+# Output trim stays off (it adds a variant per colour-channel mask). The default shaders plus the
+# prewarmed specialization variants (early-Z, alpha-off, tessellation, output trim, zero inputs)
+# ship in deko3d_shaders.bin so hot draws do not compile shaders while playing.
 banjo_gpu_output_trim = false
 
-# Lightweight integration logs only; no stack sampling or shader discovery.
-log_to_file = true
-log_level = "info"
-log_async = true
-log_flush_interval = 2
+# Release logging: warn-only and synchronous (log_async=true causes severe Horizon queue-block stalls;
+# log_level="info" disables sa2_renut_lean_diagnostics and triggers 10 s SD flushes under g_stats.mutex).
+log_to_file = false
+log_level = "warn"
+log_async = false
+log_flush_interval = 0
 log_max_file_size_mb = 20
 log_max_files = 3
 switch_profile_report = false

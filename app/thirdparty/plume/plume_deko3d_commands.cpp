@@ -132,6 +132,7 @@ namespace plume {
         sharedWords = nullptr;  // banjo-nx (2026-10-19)
         sharedWordsSize = 0;
         descriptorEpoch = 0;
+        codeEpoch = 0;
         // NaN: the first setBlendConstant of the list always writes it.
         blendConstant[0] = blendConstant[1] = blendConstant[2] = blendConstant[3] = __builtin_nanf("");
 
@@ -146,10 +147,11 @@ namespace plume {
         texSizeValid = 0;
         // Whatever the GPU holds of descriptors and shader code from before is dropped.
         dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Descriptors | DkInvalidateFlags_Shader);
-        descriptorEpoch = currentEpoch();
+        descriptorEpoch = device->descriptorEpoch.load(std::memory_order_acquire);
+        codeEpoch = device->codeEpoch.load(std::memory_order_acquire);
     }
 
-    // Descriptors written and shader code loaded so far, as one number (flushDescriptorInvalidate).
+    // Descriptors written and shader code loaded so far, as one number (kept for helper parity).
     uint64_t Deko3DCommandList::currentEpoch() const {
         return device->descriptorEpoch.load(std::memory_order_acquire) ^ (device->codeEpoch.load(std::memory_order_acquire) << 40);
     }
@@ -166,13 +168,22 @@ namespace plume {
     }
 
     void Deko3DCommandList::flushDescriptorInvalidate() {
-        // Descriptors the CPU wrote since this list last invalidated, or shader code loaded since: the GPU's caches of
-        // them are dropped before the next draw or dispatch.
-        const uint64_t epoch = currentEpoch();
-        if (epoch != descriptorEpoch) {
+        // Descriptors the CPU wrote since this list last invalidated, or shader code loaded since: invalidate only the
+        // cache(s) whose epoch advanced so descriptor updates do not flush the GPU shader I-cache.
+        const uint64_t desc = device->descriptorEpoch.load(std::memory_order_acquire);
+        const uint64_t code = device->codeEpoch.load(std::memory_order_acquire);
+        uint32_t flags = 0;
+        if (desc != descriptorEpoch) {
+            flags |= DkInvalidateFlags_Descriptors;
+            descriptorEpoch = desc;
+        }
+        if (code != codeEpoch) {
+            flags |= DkInvalidateFlags_Shader;
+            codeEpoch = code;
+        }
+        if (flags) {
             flushBarriers();
-            dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Descriptors | DkInvalidateFlags_Shader);
-            descriptorEpoch = epoch;
+            dkCmdBufBarrier(cmd, DkBarrier_None, flags);
         }
     }
 
@@ -949,9 +960,10 @@ namespace plume {
         // banjo-nx (2026-10-18): deko3d drops the Zcull data only when another depth target is bound; a copy into the
         // bound one (the copy engine does not update Zcull) leaves it describing the old depth, which would cull draws
         // the new depth passes.
-        if (Deko3DGetOptions().zcull && (dst->desc.flags & RenderTextureFlag::DEPTH_TARGET))
+        if (Deko3DGetOptions().zcull && (dst->desc.flags & RenderTextureFlag::DEPTH_TARGET)) {
             flushBarriers();
             dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Zcull);
+        }
     }
 
     void Deko3DCommandList::copyBuffer(const RenderBuffer *dst, const RenderBuffer *src) {

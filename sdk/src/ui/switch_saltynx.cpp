@@ -503,6 +503,13 @@ void Start() {
     return;
   }
 
+  // If SaltyNX ports do not exist on this console (Kernel NotFound) and no injected shared memory was found
+  // after initial startup retries, stop scanning 4096 memory regions every second and tearing down sm:.
+  static bool g_saltynx_absent = false;
+  if (g_saltynx_absent) {
+    return;
+  }
+
   // Path 1: IPC. SaltyNX creates two ports and each accepts a single session, so both are tried, with
   // a few retries: the sysmodule may take longer than us to start.
   // First there has to be room: this process only allows one port session and libnx uses it for "sm:".
@@ -538,14 +545,21 @@ void Start() {
   Result rc_port = 0;
   Result rc_handler = 0;
   const char* name = nullptr;
+  // A port other than the last one tried may exist (for example SaltySD busy while InjectServ is absent), so
+  // "SaltyNX is not installed" needs every port to answer NotFound, for several attempts in a row.
+  static unsigned g_port_not_found_streak = 0;
+  bool any_port_present = false;
 
   for (int i = 0; i < laps && !ready && with_site; ++i) {
     for (const char* candidate : kPorts) {
       Handle port = INVALID_HANDLE;
       rc_port = svcConnectToNamedPort(&port, candidate);
       if (R_FAILED(rc_port)) {
+        if (!(R_MODULE(rc_port) == Module_Kernel && R_DESCRIPTION(rc_port) == 121))
+          any_port_present = true;
         continue;
       }
+      any_port_present = true;
       Service service{};
       service.session = port;
 
@@ -612,9 +626,17 @@ void Start() {
     }
     // Path 2: no free session. If SaltyNX was injected into this process, its shared memory is already mapped here.
     if (!SearchSharedOwnMemory()) {
-      // It is retried for the whole session, not just one minute. Error 0x10801 (LimitReached) says
-      // that the port exists but its only session is busy, so it may be freed later.
       ++g_attempts;
+      // Kernel NotFound (Module_Kernel=1, Desc=121 -> 0xF201) from both ports for 30 consecutive attempts:
+      // SaltyNX is not installed on this console. Stop walking 4096 memory regions every second forever.
+      if (with_site && !any_port_present) {
+        if (++g_port_not_found_streak >= 30) {
+          g_saltynx_absent = true;
+          return;
+        }
+      } else {
+        g_port_not_found_streak = 0;
+      }
       // The first diagnosis is done on attempt 5, not 1: the first attempt happens at second zero of
       // startup, and it makes no sense to diagnose before having tried releasing "sm:".
       if (g_attempts == 5 || g_attempts == 30) {

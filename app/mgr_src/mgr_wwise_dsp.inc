@@ -5,6 +5,9 @@
 // double-rounding/NaN behavior. No restrict promise is made for guest buffers.
 #include <cmath>
 #include <cstring>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace mgr::wwise {
 inline uint32_t Read32(const uint8_t* base, uint32_t address) {
@@ -58,8 +61,25 @@ inline bool CanFilter(const PPCContext& ctx, const uint8_t* base) {
       (Read32(base, ctx.r4.u32 + 4) & 0x7fffffff) > 0x41800000) return false;
   for (unsigned i = 0; i < 4; ++i)
     if ((Read32(base, ctx.r3.u32 + i * 4) & 0x7fffffff) > 0x5f800000) return false;
-  for (uint64_t at = start; at < end; at += 4)
-    if ((Read32(base, uint32_t(at)) & 0x7fffffff) > 0x5f800000) return false;
+  // start..end < 0x80000000 guarantees PhysicalHostOffset == 0 for every sample in the buffer.
+  const uint8_t* ptr = base + start;
+  uint64_t n = ctx.r6.u32;
+  uint64_t idx = 0;
+#if defined(__aarch64__)
+  const uint32x4_t kAbsMask = vdupq_n_u32(0x7fffffffu);
+  const uint32x4_t kLimit = vdupq_n_u32(0x5f800000u);
+  uint32x4_t vmax = vdupq_n_u32(0);
+  for (; idx + 4 <= n; idx += 4) {
+    uint32x4_t v = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr + idx * 4)));
+    vmax = vmaxq_u32(vmax, vandq_u32(v, kAbsMask));
+  }
+  if (vmaxvq_u32(vmax) > 0x5f800000u) return false;
+#endif
+  for (; idx < n; ++idx) {
+    uint32_t v;
+    std::memcpy(&v, ptr + idx * 4, sizeof(v));
+    if ((__builtin_bswap32(v) & 0x7fffffffu) > 0x5f800000u) return false;
+  }
   return true;
 }
 
@@ -231,7 +251,8 @@ REXCVAR_DEFINE_BOOL(mgr_wwise_native_dsp, true, "MGR",
                     "Native bounded Wwise recursive filter; unsupported inputs or false use the original guest leaf");
 REX_EXTERN(__imp__sub_825B4070);
 REX_HOOK_RAW(sub_825B4070) {
-  if (REXCVAR_GET(mgr_wwise_native_dsp) && mgr::wwise::CanFilter(ctx, base)) {
+  static const bool wwise_native_dsp = REXCVAR_GET(mgr_wwise_native_dsp);
+  if (wwise_native_dsp && mgr::wwise::CanFilter(ctx, base)) {
     mgr::wwise::Filter(ctx, base);
     return;
   }

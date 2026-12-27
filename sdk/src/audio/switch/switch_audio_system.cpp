@@ -14,6 +14,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <rex/assert.h>
 #include <rex/audio/conversion.h>
@@ -322,7 +325,34 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
   if (REXCVAR_GET(audio_mute)) {
     std::memset(samples, 0, kBufferBytes);
   } else {
-    for (size_t i = 0; i < output.mix.size(); ++i) {
+    size_t i = 0;
+#if defined(__aarch64__)
+    const float32x4_t vlo = vdupq_n_f32(-1.0f);
+    const float32x4_t vhi = vdupq_n_f32(1.0f);
+    const float32x4_t vscale = vdupq_n_f32(32767.0f);
+    const uint32x4_t vexp_mask = vdupq_n_u32(0x7F800000u);
+    const float32x4_t vzero = vdupq_n_f32(0.0f);
+    float32x4_t vpmax = vzero;
+    uint32x4_t vsat = vdupq_n_u32(0);
+    uint16x4_t vnz = vdup_n_u16(0);
+    for (; i + 4 <= output.mix.size(); i += 4) {
+      float32x4_t v = vld1q_f32(&output.mix[i]);
+      const uint32x4_t finite = vmvnq_u32(vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v), vexp_mask), vexp_mask));
+      v = vbslq_f32(finite, v, vzero);
+      const float32x4_t mag = vabsq_f32(v);
+      vpmax = vmaxq_f32(vpmax, mag);
+      vsat = vsubq_u32(vsat, vcgtq_f32(mag, vhi));
+      const float32x4_t clamped = vminq_f32(vmaxq_f32(v, vlo), vhi);
+      const int32x4_t rounded = vcvtnq_s32_f32(vmulq_f32(clamped, vscale));
+      const int16x4_t s16v = vqmovn_s32(rounded);
+      vst1_s16(&samples[i], s16v);
+      vnz = vorr_u16(vnz, vreinterpret_u16_s16(s16v));
+    }
+    pico = vmaxvq_f32(vpmax);
+    saturated = vaddvq_u32(vsat);
+    pcm_nonzero = vmaxv_u16(vnz) != 0;
+#endif
+    for (; i < output.mix.size(); ++i) {
       const float value = std::isfinite(output.mix[i]) ? output.mix[i] : 0.0f;
       const float magnitude = std::fabs(value);
       pico = std::max(pico, magnitude);

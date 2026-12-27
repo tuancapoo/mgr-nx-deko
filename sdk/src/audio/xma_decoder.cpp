@@ -377,35 +377,43 @@ void XmaProfileRecordDecode(int64_t begin_wall_ns, int64_t begin_cpu_ns, bool su
 void XmaDecoder::WorkerThreadMain() {
   while (worker_running_) {
     // Okay, let's loop through XMA contexts to find ones we need to decode!
+    const bool profile_xma = REXCVAR_GET(audio_xma_profile);
     bool did_work = false;
-    // First the ones a kick has just enabled: they are reached without walking all 320 or touching their
-    // locks.
-    bool pending_was = false;
-    for (uint32_t word = 0; word < kPendingWords && worker_running_; ++word) {
-      uint32_t bits = g_pending[word].load(std::memory_order_acquire);
-      uint32_t index = 0;
-      while (rex::bit_scan_forward(bits, &index)) {
-        const uint32_t n = word * 32 + index;
-        bits &= ~(1u << index);
-        if (!TakePending(n)) {
-          continue;  // the kick thread took it (mode 2)
+    // Drain all kick-marked contexts before considering a full sweep; otherwise `if (did_work) continue;`
+    // would immediately re-enter with g_pending == 0 and sweep all 320 contexts after every kick batch.
+    bool any_pending = false;
+    bool drained_pending;
+    do {
+      drained_pending = false;
+      for (uint32_t word = 0; word < kPendingWords && worker_running_; ++word) {
+        uint32_t bits = g_pending[word].load(std::memory_order_acquire);
+        uint32_t index = 0;
+        while (rex::bit_scan_forward(bits, &index)) {
+          const uint32_t n = word * 32 + index;
+          bits &= ~(1u << index);
+          if (!TakePending(n)) {
+            continue;  // the kick thread took it (mode 2)
+          }
+          any_pending = true;
+          drained_pending = true;
+          const auto before = profile_xma ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+          XmaContext& context = contexts_[n];
+          const bool worked = context.Work();
+          if (worked) {
+            context.SignalWorkDone();
+            PROFILE_XMA_FRAME_DECODED();
+            if (profile_xma) {
+              const uint64_t ns = FromNs(before);
+              g_measurement_xma.contexts_worker.fetch_add(1, std::memory_order_relaxed);
+              g_measurement_xma.work_ns.fetch_add(ns, std::memory_order_relaxed);
+              MaxXma(g_measurement_xma.work_max_ns, ns);
+            }
+          }
+          did_work = did_work || worked;
         }
-        pending_was = true;
-        const auto before = std::chrono::steady_clock::now();
-        XmaContext& context = contexts_[n];
-        const bool worked = context.Work();
-        const uint64_t ns = FromNs(before);
-        if (worked) {
-          context.SignalWorkDone();
-          PROFILE_XMA_FRAME_DECODED();
-          g_measurement_xma.contexts_worker.fetch_add(1, std::memory_order_relaxed);
-          g_measurement_xma.work_ns.fetch_add(ns, std::memory_order_relaxed);
-          MaxXma(g_measurement_xma.work_max_ns, ns);
-        }
-        did_work = did_work || worked;
       }
-    }
-    if (pending_was) {
+    } while (drained_pending && worker_running_);
+    if (any_pending && profile_xma) {
       // From the kick to the data being written: the latency the game could notice.
       const int64_t from = g_pending_from_ns.load(std::memory_order_acquire);
       if (from) {
@@ -415,10 +423,8 @@ void XmaDecoder::WorkerThreadMain() {
         MaxXma(g_measurement_xma.latency_max_ns, latency);
       }
     }
-    // Full sweep as a safety net: it is how it used to work, and it serves any context left enabled
-    // without a mark. Only when there were no pending ones, so the 320 locks are not walked after every
-    // kick and the fast loop keeps the work being counted.
-    if (!pending_was) {
+    // Full sweep as a safety net only when woken with no pending bits set.
+    if (!any_pending) {
       for (uint32_t n = 0; n < kContextCount && worker_running_; n++) {
         XmaContext& context = contexts_[n];
         bool worked = context.Work();
@@ -435,10 +441,10 @@ void XmaDecoder::WorkerThreadMain() {
       resume_fence_.Wait();
     }
 
-    if (did_work) {
+    if (did_work && !any_pending) {
       continue;
     }
-    // No work done this iteration, block until signaled.
+    // No more pending work, block until signaled.
     rex::thread::Wait(work_event_.get(), false);
   }
 }
@@ -588,7 +594,7 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
      * notifications but polls the context sleeping 50 us per iteration, finds the data already written.
      */
     const int32_t worker_mode = REXCVAR_GET(audio_xma_in_worker);
-    const auto kick_before = std::chrono::steady_clock::now();
+    const auto kick_before = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     uint64_t kick_contexts = 0;
     if (worker_mode != 0) {
       uint32_t marked = kicked_value;
@@ -597,7 +603,9 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
           MarkPending(base_context_id + i);
         }
       }
-      g_pending_from_ns.store(NowNs(), std::memory_order_release);
+      if (profile) {
+        g_pending_from_ns.store(NowNs(), std::memory_order_release);
+      }
       work_event_->Set();
     }
     for (int i = 0; kicked_value && i < 32; ++i, kicked_value >>= 1) {
@@ -613,7 +621,7 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
           continue;  // the worker has taken it
         }
         ++kick_contexts;
-        if (worker_mode != 0) {
+        if (profile && worker_mode != 0) {
           g_measurement_xma.contexts_backup.fetch_add(1, std::memory_order_relaxed);
         }
         if (context.Work()) {
@@ -621,26 +629,27 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
         }
       }
     }
-    // Measurement only: how much decoding right here costs the thread requesting the kick.
-    const uint64_t kick_ns = FromNs(kick_before);
-    g_measurement_xma.kicks.fetch_add(1, std::memory_order_relaxed);
-    g_measurement_xma.kick_contexts.fetch_add(kick_contexts, std::memory_order_relaxed);
-    g_measurement_xma.kick_ns.fetch_add(kick_ns, std::memory_order_relaxed);
-    MaxXma(g_measurement_xma.kick_max_ns, kick_ns);
+    if (profile) {
+      const uint64_t kick_ns = FromNs(kick_before);
+      g_measurement_xma.kicks.fetch_add(1, std::memory_order_relaxed);
+      g_measurement_xma.kick_contexts.fetch_add(kick_contexts, std::memory_order_relaxed);
+      g_measurement_xma.kick_ns.fetch_add(kick_ns, std::memory_order_relaxed);
+      MaxXma(g_measurement_xma.kick_max_ns, kick_ns);
+    }
     if (worker_mode == 0) {
-      // With the worker already notified above, repeating the notification leaves the (auto-reset) event
-      // signaled after its iteration and costs a full sweep of the 320 contexts per kick, 1,555 times per
-      // second.
       work_event_->Set();
     }
-    if (profile) RecordXmaCaller(false, profile_wall, profile_cpu, true);
-    ReportXma();
+    if (profile) {
+      RecordXmaCaller(false, profile_wall, profile_cpu, true);
+      ReportXma();
+    }
   } else if (r >= XmaRegister::Context0Lock && r <= XmaRegister::Context9Lock) {
     // Context lock command.
     // This requests a lock by flagging the context.
     // XMADisableContext
+    const bool profile = REXCVAR_GET(audio_xma_profile);
     uint32_t base_context_id = (r - XmaRegister::Context0Lock) * 32;
-    const auto lock_before = std::chrono::steady_clock::now();
+    const auto lock_before = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     uint64_t lock_contexts = 0;
     for (int i = 0; value && i < 32; ++i, value >>= 1) {
       if (value & 1) {
@@ -655,14 +664,14 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
         context.Block(false);
       }
     }
-    // Measurement only: how long the thread requesting the lock waits for the worker to release the
-    // context.
-    const uint64_t lock_ns = FromNs(lock_before);
-    g_measurement_xma.locks.fetch_add(1, std::memory_order_relaxed);
-    g_measurement_xma.lock_contexts.fetch_add(lock_contexts, std::memory_order_relaxed);
-    g_measurement_xma.lock_ns.fetch_add(lock_ns, std::memory_order_relaxed);
-    MaxXma(g_measurement_xma.lock_max_ns, lock_ns);
-    ReportXma();
+    if (profile) {
+      const uint64_t lock_ns = FromNs(lock_before);
+      g_measurement_xma.locks.fetch_add(1, std::memory_order_relaxed);
+      g_measurement_xma.lock_contexts.fetch_add(lock_contexts, std::memory_order_relaxed);
+      g_measurement_xma.lock_ns.fetch_add(lock_ns, std::memory_order_relaxed);
+      MaxXma(g_measurement_xma.lock_max_ns, lock_ns);
+      ReportXma();
+    }
     // Signal the decoder thread to start processing.
     // work_event_->Set();
   } else if (r >= XmaRegister::Context0Clear && r <= XmaRegister::Context9Clear) {
