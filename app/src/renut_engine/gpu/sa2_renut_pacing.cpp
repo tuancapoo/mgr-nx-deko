@@ -105,7 +105,7 @@ void NoteRelease(Clock::time_point arrived, Clock::time_point released, bool lat
   }
   s.released = released;
   if (s.since == Clock::time_point{}) s.since = released;
-  static const int report_s = std::max(1, int(REXCVAR_GET(sa2_renut_pacing_report_s)));
+  const int report_s = std::max(1, int(REXCVAR_GET(sa2_renut_pacing_report_s)));
   if (released - s.since < std::chrono::seconds(report_s)) return;
   if (s.frames)
     REXLOG_INFO("[renut] game thread, {:.1f} s: {} frames, {:.2f} ms a frame from Swap to Swap (most {:.2f} ms), "

@@ -176,7 +176,7 @@ void DumpShaderObject(const uint8_t* base, uint32_t object, bool vertex) {
 // Draw-time shader load (FlushState's shader part, called from every Draw*).
 REX_EXTERN(__imp__sub_826CB580);
 REX_HOOK_RAW(sub_826CB580) {
-  static const bool dump_shaders = REXCVAR_GET(mgr_dump_shaders);
+  const bool dump_shaders = REXCVAR_GET(mgr_dump_shaders);
 #if MGR_NATIVE_RENDERER
   const uint32_t device = ctx.r3.u32;
   if (dump_shaders && !(device >= 0x40000000 && device < 0x7F000000)) {
@@ -362,7 +362,7 @@ REX_HOOK_RAW(sub_826B2FC0) {
   const uint64_t swap_seq = renut_active ? banjo::renut_gpu::MgrSwapDisplayedSeq() : 0;
 #endif
   __imp__sub_826B2FC0(ctx, base);
-  static const bool wait_enabled = REXCVAR_GET(mgr_gpu_wait_sleep);
+  const bool wait_enabled = REXCVAR_GET(mgr_gpu_wait_sleep);
   if (wait_enabled) {
     const uint32_t pending = Load32(base, record + 8);
     if (pending + 1u >= 2u) {

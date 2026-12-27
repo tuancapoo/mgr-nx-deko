@@ -117,6 +117,7 @@ def read_stats(path, min_draws):
             continue
         rows.append({'seconds': seconds, 'frames': frames, 'fps': float(d['fps']),
                      'render': float(r.group(1)), 'gpu': float(g.group(1)),
+                     'render_n': int(r.group(2)), 'gpu_n': int(g.group(2)),
                      'draws': int(dr.group(1)), 'draws_frame': int(dr.group(1)) / frames})
     return rows
 
@@ -125,8 +126,12 @@ def summarize_stats(path, rows):
     seconds = sum(r['seconds'] for r in rows)
     frames = sum(r['frames'] for r in rows)
     fps = frames / seconds if seconds else 0.0
-    render = sum(r['render'] * r['frames'] for r in rows) / frames if frames else 0.0
-    gpu = sum(r['gpu'] * r['frames'] for r in rows) / frames if frames else 0.0
+    # The producer divides each timing total by its own frame count (render-thread frames vs GPU frames; GPU samples
+    # arrive per completed slot and need not match the game-frame count), so weight by those counts, not by 'frames'.
+    render_n = sum(r['render_n'] for r in rows)
+    gpu_n = sum(r['gpu_n'] for r in rows)
+    render = sum(r['render'] * r['render_n'] for r in rows) / render_n if render_n else 0.0
+    gpu = sum(r['gpu'] * r['gpu_n'] for r in rows) / gpu_n if gpu_n else 0.0
     draws_frame = sum(r['draws'] for r in rows) / frames if frames else 0.0
     print(f'  {os.path.basename(path)}: {len(rows)} interval(s), {seconds:.0f} s, {frames} frames; '
           f'{fps:.2f} fps, render {render:.2f} ms, GPU {gpu:.2f} ms, {draws_frame:.0f} draws/frame')

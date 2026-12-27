@@ -251,8 +251,7 @@ REXCVAR_DEFINE_BOOL(mgr_wwise_native_dsp, true, "MGR",
                     "Native bounded Wwise recursive filter; unsupported inputs or false use the original guest leaf");
 REX_EXTERN(__imp__sub_825B4070);
 REX_HOOK_RAW(sub_825B4070) {
-  static const bool wwise_native_dsp = REXCVAR_GET(mgr_wwise_native_dsp);
-  if (wwise_native_dsp && mgr::wwise::CanFilter(ctx, base)) {
+  if (REXCVAR_GET(mgr_wwise_native_dsp) && mgr::wwise::CanFilter(ctx, base)) {
     mgr::wwise::Filter(ctx, base);
     return;
   }

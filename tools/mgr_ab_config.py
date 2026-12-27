@@ -47,16 +47,88 @@ TARGETS = {
     20: 'banjo_renut_exact_sample',
 }
 
+# For an in-run A/B to measure anything, the target feature must be enabled in its "on" half; the base config is
+# what enables it (the off half turns it off). These are the cvars that gate each target, with the cvar's own default
+# for a base that omits the key: (key, default, check, hint).
+def _is_true(v):
+    return v.strip().lower() == 'true'
+
+
+def _nonneg_int(v):
+    try:
+        return int(v) >= 0
+    except ValueError:
+        return False
+
+
+def _positive_int(v):
+    try:
+        return int(v) > 0
+    except ValueError:
+        return False
+
+
+TARGET_REQUIREMENTS = {
+    1: [('banjo_renut_precise_barriers', 'true', _is_true, 'true')],
+    2: [('banjo_ring_core', '1', _nonneg_int, 'a core number (0-2), not -1 (unpinned)')],
+    3: [('banjo_renut_shared_dedupe', 'true', _is_true, 'true')],
+    4: [('banjo_renut_push_point_only', 'true', _is_true, 'true')],
+    5: [('banjo_renut_capture_pool', 'true', _is_true, 'true')],
+    6: [('banjo_renut_exact_streams', 'true', _is_true, 'true')],
+    7: [('banjo_gpu_bool_spec', 'true', _is_true, 'true')],
+    8: [('banjo_gpu_blend_skip', 'true', _is_true, 'true')],
+    9: [('banjo_gpu_tess_grid', 'true', _is_true, 'true')],
+    11: [('banjo_gpu_depth_only', 'true', _is_true, 'true')],
+    12: [('banjo_gpu_output_trim', 'true', _is_true, 'true')],
+    13: [('banjo_gpu_depth_words_view', 'true', _is_true, 'true')],
+    14: [('banjo_renut_record_worker', 'true', _is_true, 'true')],
+    15: [('banjo_deko3d_light_branch', 'false', _is_true, 'true (it is off by default)')],
+    16: [('banjo_deko3d_gpr32', 'false', _is_true, 'true (it is off by default)')],
+    17: [('banjo_deko3d_skin_once', 'false', _is_true, 'true (it is off by default)')],
+    18: [('banjo_deko3d_eager_kicks', 'true', _is_true, 'true')],
+    19: [('banjo_deko3d_auto_kick_draws', '0', _positive_int,
+          'a positive draw count in the base config (e.g. 300); the generator does not choose one'),
+         ('banjo_deko3d_eager_kicks', 'true', _is_true, 'true (auto-kick requires eager kicks)'),
+         ('banjo_deko3d_kick_submit', 'true', _is_true, 'true (auto-kick requires kick submission)')],
+    20: [('banjo_renut_exact_sample', 'false', _is_true,
+          'true (set banjo_renut_exact_sample = true in the base config)'),
+         ('banjo_renut_exact_streams', 'true', _is_true, 'true (the sampled check runs inside exact streams)')],
+}
+
 
 def set_key(text, key, value):
     """Replace key = ... if present, else append it."""
-    pattern = re.compile(r'(?m)^' + re.escape(key) + r'\s*=.*$')
+    pattern = re.compile(r'(?m)^[ \t]*' + re.escape(key) + r'\s*=.*$')
     line = f'{key} = {value}'
     if pattern.search(text):
         return pattern.sub(lambda _m: line, text)
     if not text.endswith('\n'):
         text += '\n'
     return text + line + '\n'
+
+
+def config_value(text, key):
+    """The effective value of a flat key in a generated config, unquoted."""
+    m = re.search(r'(?m)^[ \t]*' + re.escape(key) + r'[ \t]*=[ \t]*([^#\n]*?)[ \t]*(?:#.*)?$', text)
+    if not m:
+        return None
+    value = m.group(1).strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in '\'"':
+        value = value[1:-1]
+    return value
+
+
+def validate_target(text, target):
+    """Warn when the target's feature stays off in the 'on' half, so the report would compare identical states."""
+    warnings = []
+    for key, default, check, hint in TARGET_REQUIREMENTS.get(target, ()):
+        value = config_value(text, key)
+        if value is None:
+            value = default
+        if not check(value):
+            warnings.append(f'warning: A/B target {target} ({TARGETS[target]}) will be inactive in its on half: '
+                            f'{key} is {value!r}, needs {hint}')
+    return warnings
 
 
 def main():
@@ -107,6 +179,9 @@ def main():
             ('renut_gpu_profile', '0'),
             ('banjo_renut_diag_gpu_shaders', 'false'),
             ('sa2_renut_lean_diagnostics', 'true'),
+            ('banjo_renut_diag_counts', 'false'),
+            ('banjo_renut_diag_draw_log_s', '0'),
+            ('banjo_renut_diag_stream_dump_vs', '""'),
             ('banjo_renut_stats_s', str(args.stats_seconds)),
             ('sa2_renut_pacing_report_s', '10'),
             ('banjo_renut_ab_target', str(args.target)),
@@ -128,6 +203,7 @@ def main():
             ('renut_gpu_profile', '2'),
             ('banjo_renut_diag_gpu_shaders', 'true'),
             ('sa2_renut_lean_diagnostics', 'false'),
+            ('banjo_renut_diag_counts', 'true'),
             ('banjo_renut_stats_s', str(args.stats_seconds)),
             ('sa2_renut_pacing_report_s', '1'),
             ('banjo_renut_ab_target', str(args.target)),
@@ -137,6 +213,8 @@ def main():
         settings.append(('mgr_startup_bench', 'true'))
     for key, value in settings:
         text = set_key(text, key, value)
+    for warning in validate_target(text, args.target):
+        print(warning, file=sys.stderr)
 
     header = (
         '# In-run A/B diagnostic config. DO NOT keep this as the normal mgr.toml when done: it logs to\n'

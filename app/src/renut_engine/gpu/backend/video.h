@@ -306,7 +306,8 @@ public:
   // fills are done (QueueKickFlush): the upload ring written so far goes to the cleaner, the list ended at the last
   // kick to the GPU, and the open list ends here when it holds enough draws. And a draw recorded into the open list.
   static void KickLocked(bool auto_kick = false);
-  // banjo-nx (2026-12-27, banjo_deko3d_auto_kick_draws): whether the open list is due an automatic split now.
+  // banjo-nx (2026-12-27, banjo_deko3d_auto_kick_draws): whether the open list is due an automatic split now, when no
+  // vertex or texture read is pending (AutoKickFlush).
   static bool AutoKickDueLocked();
   static void NoteDrawLocked();
   static plume::RenderCommandList *CommandListLocked();

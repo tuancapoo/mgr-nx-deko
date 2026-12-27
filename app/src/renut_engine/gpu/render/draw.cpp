@@ -109,6 +109,10 @@ REXCVAR_DEFINE_BOOL(sa2_renut_lean_diagnostics, true, "SA2/Renderer",
                     "alignment census) are kept only while those lines are logged (log_level info or lower), and the "
                     "draw and stream dumps' checks are made once instead of a call per draw")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_renut_diag_counts, true, "Banjo/Diagnostics",
+                    "Renut's renderer: keep the per-draw diagnostic counts (draw kinds, fetch alignment census) even "
+                    "when log_level is info. Off: no per-draw counting; the [renut] and [renut A/B] lines stay")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DECLARE(bool, sa2_renut_neon_compare);  // sa2-nx (2026-10-20): backend/queued.cpp
 
@@ -124,6 +128,8 @@ namespace {
 // logged), once.
 bool DiagCountsOn() {
   static const bool on = [] {
+    if (!REXCVAR_GET(banjo_renut_diag_counts))
+      return false;
     if (!REXCVAR_GET(sa2_renut_lean_diagnostics))
       return true;
     auto *logger = ::rex::GetLoggerRaw(::rex::log::core());
@@ -4117,6 +4123,12 @@ void FlushVertexFillsLocked(bool new_interval) {
     std::memcpy(c.dst, c.src, c.size);
   g_copy_fills.clear();
   ++g_fetch_copy_generation;
+}
+
+// Nothing is waiting to be read from guest memory at the guest kick (banjo_deko3d_auto_kick_draws): an automatic
+// list split may be submitted only while this holds.
+bool HasPendingVertexFillsLocked() {
+  return !g_stream_fills.empty() || !g_copy_fills.empty();
 }
 
 void SetTilesLocked(const ClearRect *rects, u32 count) {

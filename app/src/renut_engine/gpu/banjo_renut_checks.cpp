@@ -19,10 +19,12 @@ void QueueKickFlush() {
 void AutoKickFlush() {
   if (!::renut::gpu::Video::AutoKickDueLocked())
     return;
-  // Same stream-check interval as the guest's kick: the guest has not handed off anything new; only the GPU
-  // submission boundary is new.
-  ::renut::gpu::FlushVertexFillsLocked(false);
-  ::renut::gpu::FlushTextureFillsLocked();
+  // An automatic split is not the guest's kick: until the guest kicks, vertex and texture reads queued by the
+  // draws must stay deferred (FlushVertexFillsLocked / FlushTextureFillsLocked at QueueKickFlush), because the game
+  // may still write those buffers. Submit only when there is nothing pending to read; otherwise the list stays
+  // open for the guest kick. The stream-check interval is unchanged either way.
+  if (::renut::gpu::HasPendingVertexFillsLocked() || ::renut::gpu::HasPendingTextureFillsLocked())
+    return;
   ::renut::gpu::Video::KickLocked(true);
 }
 

@@ -659,14 +659,24 @@ bool RexGmProtect(uint8_t* address, size_t length, RexGmAccess access, RexGmAcce
     size_t perm_run_start = 0;
     size_t perm_run_len = 0;
     bool perm_run_ro = false;
+    // Commit a page's logical permission only after its host operation succeeded. If the host operation fails, the
+    // page keeps its old logical state, so a retry does not take the writable fast path over an unmapped page.
+    auto commit_perm_page = [&](size_t rp) {
+        if (must_be) s.protection.erase(rp);
+        else s.protection[rp] = access;
+    };
     auto flush_perm_run = [&]() -> bool {
         if (perm_run_len == 0) return true;
-        if (ProtectRangeWithPermissions(s.base + perm_run_start, perm_run_len, perm_run_ro)) {
+        const size_t run_start = perm_run_start;
+        const size_t run_len = perm_run_len;
+        if (ProtectRangeWithPermissions(s.base + run_start, run_len, perm_run_ro)) {
+            for (size_t rp = run_start; rp < run_start + run_len; rp += kPageSize)
+                commit_perm_page(rp);
             perm_run_len = 0;
             return true;
         }
         // Fallback: per-page unmap/map if permission syscall is rejected.
-        for (size_t rp = perm_run_start; rp < perm_run_start + perm_run_len; rp += kPageSize) {
+        for (size_t rp = run_start; rp < run_start + run_len; rp += kPageSize) {
             if (const View* rv = ViewFor(s, wbase + rp)) {
                 const size_t roff = rv->offset + (rp - static_cast<size_t>(rv->base - s.base));
                 if (Chunk* rc_chunk = ChunkAt(s, roff)) {
@@ -684,6 +694,8 @@ bool RexGmProtect(uint8_t* address, size_t length, RexGmAccess access, RexGmAcce
                     else s.mapped += kPageSize;
                 }
             }
+            // This page's mapping operation succeeded: commit its logical permission before the next page.
+            commit_perm_page(rp);
         }
         perm_run_len = 0;
         return true;
@@ -691,6 +703,7 @@ bool RexGmProtect(uint8_t* address, size_t length, RexGmAccess access, RexGmAcce
 
     for (size_t p = begin; p < end; p += kPageSize) {
         const bool was = (AccessOf(s, p) == REX_GM_WRITE);
+        bool deferred = false;
 
         if (was != must_be) {
             if (const View* v = ViewFor(s, wbase + p)) {
@@ -711,6 +724,7 @@ bool RexGmProtect(uint8_t* address, size_t length, RexGmAccess access, RexGmAcce
                             perm_run_ro = was;
                         }
                         perm_run_len += kPageSize;
+                        deferred = true;
                     } else {
                         const u64 src = reinterpret_cast<u64>(
                             static_cast<uint8_t*>(c->shadow) + (off_mapping - c->offset));
@@ -728,8 +742,7 @@ bool RexGmProtect(uint8_t* address, size_t length, RexGmAccess access, RexGmAcce
             }
         }
 
-        if (must_be) s.protection.erase(p);
-        else s.protection[p] = access;
+        if (!deferred) commit_perm_page(p);
     }
     if (!flush_perm_run()) return false;
     return true;

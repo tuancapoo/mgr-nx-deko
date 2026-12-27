@@ -66,6 +66,9 @@ struct DrawCall {
 // banjo-nx (2026-12-27, banjo_deko3d_auto_kick_draws): new_interval false keeps the cached-stream check interval
 // (g_flush_serial): an automatic list split is not a guest kick and the guest has not rewritten anything since.
 void FlushVertexFillsLocked(bool new_interval = true);
+// True while vertex streams or fetch copies queued since the last flush still wait to be read from guest memory at
+// the guest's kick.
+bool HasPendingVertexFillsLocked();
 
 // The float constants of a replayed draw: the groups of four registers its
 // command buffer had set by the draw (m_Pending bit 63 - group) are in the

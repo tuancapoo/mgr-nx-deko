@@ -751,8 +751,11 @@ static void RunStartupBench() {
   {
     uint64_t acc = 0;
     const auto t0 = Clock::now();
-    for (unsigned i = 0; i < 65536; ++i)
+    for (unsigned i = 0; i < 65536; ++i) {
       acc += std::memcmp(a.data(), b.data(), 40 * 64);
+      // Keep each comparison: the buffers do not change, so without a compiler barrier the loop can be collapsed.
+      std::atomic_signal_fence(std::memory_order_acq_rel);
+    }
     const double took = ms(Clock::now() - t0);
     sink = sink + acc;
     REXLOG_INFO("[bench] memcmp 2560 B: {:.1f} us/call", took * 1000.0 / 65536.0);
